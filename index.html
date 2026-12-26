@@ -7,7 +7,7 @@
 <meta name="claude:search" content="浏览器里的 3D 体素挖掘放置游戏，类似沙盒方块游戏。玩家可以行走、跳跃、挖掘和放置草方块与石头。使用 WebGPU、WGSL 和 WebAssembly 实现。">
 <style>
 :root{--s:2px;--barX:0px;--barY:0px;--blur:none}
-html,body{margin:0;height:100%;overflow:hidden;background:#17202b;color:#fff;font:14px/1.5 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;user-select:none;-webkit-user-select:none}
+html,body{margin:0;height:100%;overflow:hidden;background:#17202b;color:#fff;font:14px/1.5 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
 html.turned body{position:fixed;left:0;top:0;transform-origin:0 0}
 html.turned #worldList,html.turned #videoList,html.turned #videoList button{touch-action:none}
 html.turned #videoList input{pointer-events:none}
@@ -18,7 +18,7 @@ canvas#view{width:100%;height:100%;display:block;touch-action:none}
 #cross{position:fixed;pointer-events:none;mix-blend-mode:exclusion;image-rendering:pixelated}
 #bar{position:fixed;left:var(--barX);top:var(--barY);width:calc(182*var(--s));height:calc(22*var(--s))}
 #barView{position:fixed;pointer-events:none;image-rendering:pixelated}
-.slot{position:absolute;top:var(--s);left:calc((1 + 20*var(--i))*var(--s));width:calc(20*var(--s));height:calc(20*var(--s));padding:0;border:0;background:none;cursor:pointer}
+.slot{position:absolute;top:var(--s);left:calc((1 + 20*var(--i))*var(--s));width:calc(20*var(--s));height:calc(20*var(--s));padding:0;border:0;background:none;cursor:pointer;outline:0}
 #chatView{position:fixed;pointer-events:none;image-rendering:pixelated}
 body.typing #touch{display:none}
 body.atTitle #chatView{display:none}
