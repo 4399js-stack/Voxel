@@ -1614,7 +1614,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   let offhand = [null], grid = Array(4).fill(null);  // 副手；生存物品栏里的 2x2 合成格
   let inv = Array(9).fill(null), extra = { 1: 0, 2: 0 };
   let icons = {};
-  const iconOf = b => icons[b] ??= isFlat(b) ? gui[plantKey(b)] : blockIcon(...iconFaces(b), guiPx, b === SLAB);
+  const iconOf = b => icons[b] ??= isFlat(b) ? gui[plantKey(b)] : b === CHEST ? chestIcon(guiPx) : blockIcon(...iconFaces(b), guiPx, b === SLAB);
   const stackOf = (b, n, d) => d ? { b, n, d } : { b, n };
   // 捡到的东西：先并进手上、副手、快捷栏、27 格里没满的同类，再按快捷栏、27 格的顺序占空格
   function addItem(b, d) {
@@ -2247,6 +2247,33 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       if (data[i + 3] < 26) continue;
       for (let k = 0; k < 3; k++) dst.data[o + k] = data[i + k] * m[6];
       dst.data[o + 3] = 255;
+      break;
+    }
+    g.putImageData(dst, 0, 0);
+    return c;
+  }
+  // 物品栏里的箱子（原版 item/chest）：绕 y 转 45 度、俯 30 度、缩放 0.625，画的是 14 像素见方的实体模型，锁扣在右边那一面
+  function chestIcon(px) {
+    let img = gui.chest, k = img.width / 64;
+    while (k >= 2 && k >= 1.25 * px) {   // 高清贴图先逐级缩小
+      const [c, g] = canvas2d(img.width / 2); g.imageSmoothingEnabled = true; g.drawImage(img, 0, 0, c.width, c.width); img = c; k /= 2;
+    }
+    const [tex, pen] = canvas2d(img.width); pen.drawImage(img, 0, 0);
+    const data = pen.getImageData(0, 0, tex.width, tex.width).data, size = 16 * px, [c, g] = canvas2d(size), dst = g.createImageData(size, size), r = Math.SQRT1_2;
+    const at = (x, y, z) => { const a = ((x - 8) + (z - 8)) * r, b = ((z - 8) - (x - 8)) * r; return [(8 + a * 0.625) * px, (8 - ((y - 8) * Math.cos(Math.PI / 6) - b * 0.5) * 0.625) * px]; };
+    // 锁扣、盖子、箱体，靠前的在前面：[贴图 u, v, 最小角, 宽, 高, 深]。每个只看得到顶面、左边（西）和右边（南，正面）
+    const faces = [[0, 0, 7, 7, 15, 2, 4, 1], [0, 0, 1, 9, 1, 14, 5, 14], [0, 19, 1, 0, 1, 14, 10, 14]].flatMap(([u, v, x, y, z, w, h, d]) => [
+      [at(x, y + h, z), at(x + w, y + h, z), at(x, y + h, z + d), u + d + w, v + d, w, -d, 1],
+      [at(x, y, z + d), at(x, y, z), at(x, y + h, z + d), u, v + d, d, h, 0.65],
+      [at(x + w, y, z + d), at(x, y, z + d), at(x + w, y + h, z + d), u + 2 * d + w, v + d, w, h, 0.4]]);
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) for (const [o, a, b, u, v, w, h, shade] of faces) {
+      const ax = a[0] - o[0], ay = a[1] - o[1], bx = b[0] - o[0], by = b[1] - o[1], dx = x + 0.5 - o[0], dy = y + 0.5 - o[1], det = ax * by - bx * ay;
+      const s = (dx * by - dy * bx) / det, t = (dy * ax - dx * ay) / det;
+      if (s < 0 || t < 0 || s >= 1 || t >= 1) continue;
+      const i = (Math.floor((v + t * h) * k - (h < 0 ? 1e-6 : 0)) * tex.width + Math.floor((u + s * w) * k)) * 4, q = (y * size + x) * 4;
+      if (data[i + 3] < 26) continue;
+      for (let n = 0; n < 3; n++) dst.data[q + n] = data[i + n] * shade;
+      dst.data[q + 3] = 255;
       break;
     }
     g.putImageData(dst, 0, 0);
