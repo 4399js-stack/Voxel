@@ -12,10 +12,10 @@ enum { MINY = -64, TALL = 384, SEC = 16, NY = TALL / SEC, CHUNK = 256 * TALL, SL
 // 51 玻璃（有碰撞，完全透光）；52 海绵、53 湿海绵；
 // 54-69 羊毛；70 蒲公英、71 虞美人、72 红色蘑菇、73 棕色蘑菇（和树苗一样不挡光、没有碰撞，棕色蘑菇发出 1 级光）；74 金块；
 // 100 铁块、101 苔石、102 TNT、103 红砖块、104 书架；105 平滑石头台阶（下半格）、106 上半格、107 两块叠成的整格；
-// 108 黑曜石；110 立着的火把、111-114 墙上的火把（朝北南西东）：没有碰撞、不挡光，发出 14 级光；120 火：没有碰撞、发出 15 级光，可以被别的方块顶掉；
+// 108 黑曜石；110 立着的火把、111-114 墙上的火把（朝北南西东）：没有碰撞、不挡光，发出 14 级光；109 钻石矿石、115 钻石块；130-141 箱子（朝北南西东；单个、大箱子左半、右半各四个）：有碰撞、不挡光，网格在 JS 里画；120 火：没有碰撞、发出 15 级光，可以被别的方块顶掉；
 // 80-95 立着的告示牌、96-99 墙上的告示牌（朝北南西东）：没有碰撞、不挡光，流体进不来
 enum { GRASS = 1, BEDROCK = 6, SAPLING = 8, LEAVES = 15, WATER = 16, LAVA = 32, FLUID_END = 48, PLACED_LEAVES = 50, GLASS = 51,
-       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, FIRE = 120 };
+       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, FIRE = 120, DIAMOND_ORE = 109, CHEST = 130, CHEST_END = 142 };
 enum { CLEAN = 0, DIRTY_LIGHT = 1, DIRTY_BLOCK = 2 };   // 段状态：只有光照变了 / 方块变了（要在当帧重建）
 enum { QUEUE = 1 << 18, TOUCHED = 1 << 18, HASH = 1 << 19 };
 
@@ -44,10 +44,11 @@ static inline int plant(int b) { return b == SAPLING || (b >= DANDELION && b <= 
 static inline int sign(int b) { return b >= SIGN && b < SIGN_END; }
 static inline int torch(int b) { return b >= TORCH && b < TORCH_END; }
 static inline int thin(int b) { return plant(b) || sign(b) || torch(b); }
+static inline int chest(int b) { return b >= CHEST && b < CHEST_END; }
 static inline int emits(int b) { return hot(b) || b == FIRE ? 15 : torch(b) ? 14 : b == BROWN_MUSHROOM; }   // 方块自己发的光
 static inline int solid(int b) { return b && !thin(b) && !fluid(b) && b != FIRE; }          // 有碰撞
 static inline int halved(int b) { return b == SLAB || b == SLAB_TOP; }            // 只占半格
-static inline int opaque(int b) { return solid(b) && !leafy(b) && b != GLASS && !halved(b); }                  // 完全挡光
+static inline int opaque(int b) { return solid(b) && !leafy(b) && b != GLASS && !halved(b) && !chest(b); }                  // 完全挡光
 static inline int dims(int b) { return fluid(b) || leafy(b); }                     // 露天的光穿过时也要减 1
 // 区块所在的槽位，没有载入时是 -1
 static inline int slotOf(int cx, int cz) {
@@ -813,13 +814,15 @@ void EXPORT(caverns)(int cx, int cz) {
 // hide：贴着空气的矿石有百分之几不生成（只在有洞穴的地形里）
 static const struct { int block, size, tries, low, high, peak, hide; } VEINS[] = {
   { 3, 33, 70, 0, 160, 0 }, { 10, 33, 140, -64, 320, 0 }, { 11, 17, 200, 0, 192, 1, 50 }, { 12, 9, 100, -24, 56, 1 }, { 12, 4, 100, -64, 72, 0 },
-  { 13, 9, 40, -64, 32, 1, 50 }, { 13, 9, 5, -64, -48, 0, 50 } };
+  { 13, 9, 40, -64, 32, 1, 50 }, { 13, 9, 5, -64, -48, 0, 50 },
+  { DIAMOND_ORE, 4, 70, -144, 16, 1, 50 }, { DIAMOND_ORE, 8, 20, -64, -4, 0, 50 }, { DIAMOND_ORE, 12, 1, -144, 16, 1, 70 }, { DIAMOND_ORE, 8, 40, -144, 16, 1, 100 } };   // 钻石只在地形版本 7（caves = 2）里有
 // 区块 (cx, cz) 的矿脉写进草稿。草稿的最小角是 (x0, low, z0)，n x n 格，到 high - 1 层；top 以上没有石头，不用试
 void EXPORT(veins)(int seed, int cx, int cz, int x0, int z0, int n, int low, int high, int top, int caves) {
   u32 own = (u32)cx * 0x4F9939F5u ^ (u32)cz * 0x1EF1565Bu ^ ((u32)seed ^ 0x66u) * 0x297A2D39u;
   own = (own ^ own >> 15) * 0x2C1B3C6Du; own ^= own >> 13;
   int layer = n * n;
   for (int v = 0; v < (int)(sizeof VEINS / sizeof *VEINS); v++) {
+    if (VEINS[v].block == DIAMOND_ORE && caves < 2) continue;
     dice = own + v * 0x9E3779B9u;
     int size = VEINS[v].size, count = (int)((float)VEINS[v].tries / 10 + rnd()), span = VEINS[v].high - VEINS[v].low;
     for (int t = 0; t < count; t++) {
@@ -867,7 +870,12 @@ static int hitThin(int b, const double *o, const double *d, const int *c, double
     if (sign(b)) { box0[a] = a == 1 ? 0.0 : 0.25; box1[a] = a == 1 ? 1.0 : 0.75; }
   }
   if (b == FIRE) for (int a = 0; a < 3; a++) { box0[a] = 0; box1[a] = a == 1 && solid(block(c[0], c[1] - 1, c[2])) ? 0.0625 : 1; }
-  if (torch(b)) {   // 立着的 4x10x4；墙上的 5x10x5，贴着后面那块
+  if (chest(b)) {   // 14x14x14，大箱子连着的那一边伸到头
+    static const u8 RIGHT[4] = { 3, 2, 0, 1 };   // 朝北南西东时，顺时针那一边是东西北南
+    int face = (b - CHEST) & 3, type = (b - CHEST) >> 2, side = type == 1 ? RIGHT[face] : type == 2 ? RIGHT[face] ^ 1 : -1;
+    for (int a = 0; a < 3; a++) { box0[a] = a == 1 ? 0 : 0.0625; box1[a] = a == 1 ? 0.875 : 0.9375; }
+    if (side == 0) box0[2] = 0; if (side == 1) box1[2] = 1; if (side == 2) box0[0] = 0; if (side == 3) box1[0] = 1;
+  } else if (torch(b)) {   // 立着的 4x10x4；墙上的 5x10x5，贴着后面那块
     box0[0] = box0[2] = 0.375; box1[0] = box1[2] = 0.625; box0[1] = 0; box1[1] = 0.625;
     if (b > TORCH) {
       int k = b - TORCH - 1, a = k < 2 ? 2 : 0;
@@ -908,13 +916,13 @@ void EXPORT(raycast)(double ox, double oy, double oz, double dx, double dy, doub
   if (!(reach >= 0.0)) return;
   for (;;) {
     int b = block(c[0], c[1], c[2]);
-    if (solid(b) && !halved(b)) {
+    if (solid(b) && !halved(b) && !chest(b)) {
       state[5] = 1;
       for (int a = 0; a < 3; a++) { state[6 + a] = (double)c[a]; state[9 + a] = (double)p[a]; }
       return;
     }
     int normal[3];
-    if ((thin(b) || halved(b) || b == FIRE) && hitThin(b, o, d, c, reach, normal)) {
+    if ((thin(b) || halved(b) || chest(b) || b == FIRE) && hitThin(b, o, d, c, reach, normal)) {
       state[5] = 1;
       for (int a = 0; a < 3; a++) { state[6 + a] = (double)c[a]; state[9 + a] = (double)(c[a] + (b == FIRE ? 0 : normal[a])); }   // 点着火放方块时直接顶掉火
       return;
@@ -966,7 +974,7 @@ static void gather(int s, int y0) {
   }
 }
 static inline int cell(const int *p) { return nearL[spot(p)]; }
-static inline int shut(const int *p) { int b = nearB[spot(p)]; return solid(b) && b != GLASS && !halved(b); }   // 遮蔽：有完整碰撞的方块都算，包括树叶，玻璃除外
+static inline int shut(const int *p) { int b = nearB[spot(p)]; return solid(b) && b != GLASS && !halved(b) && !chest(b); }   // 遮蔽：有完整碰撞的方块都算，包括树叶，玻璃除外
 static inline int warm(const int *p) { return nearG[spot(p)]; }
 // 实心格的亮度算 0。正前方任一种亮度大于 2 时，亮度为 0 的格子改用正前方的（原版 smoothBlend 的规则）
 static inline int shine(int l, int front, int bright) { return l != SOLID && l ? l : bright ? front : 0; }
@@ -1048,7 +1056,7 @@ int EXPORT(build_section)(int i) {
   gather(s, y0);
   for (int y = y0; y < y0 + SEC; y++) for (int z = z0; z < z0 + SEC; z++) for (int x = x0; x < x0 + SEC; x++) {
     int here[3] = { x, y, z }, b = nearB[spot(here)];
-    if (!solid(b)) continue;   // 流体的网格在 JS 里生成
+    if (!solid(b) || chest(b)) continue;   // 流体的网格在 JS 里生成
     for (int f = 0; f < 6; f++) {
       int axis = f >> 1, dir = f & 1 ? -1 : 1, first = FIRST[f], second = 3 - axis - first;
       int front[3] = { x, y, z };
