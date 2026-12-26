@@ -5353,6 +5353,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   layoutGui();
   const stickEl = $("stick");
   const moveStick = e => {
+    if (!playing) return;   // 打开物品栏、菜单或聊天后，手指还按着也不再走；关上以后手指一动就接着走
     const r = boxOf(stickEl), [px, py] = pointAt(e);
     const x = (px - r.x) / r.width * 2 - 1, y = (py - r.y) / r.height * 2 - 1;
     const len = Math.max(1, Math.hypot(x, y));
