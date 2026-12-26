@@ -14,7 +14,7 @@ enum { MINY = -64, TALL = 384, SEC = 16, NY = TALL / SEC, CHUNK = 256 * TALL, SL
 // 100 铁块、101 苔石、102 TNT、103 红砖块、104 书架；105 平滑石头台阶（下半格）、106 上半格、107 两块叠成的整格；
 // 108 黑曜石；110 立着的火把、111-114 墙上的火把（朝北南西东）：没有碰撞、不挡光，发出 14 级光；
 // 80-95 立着的告示牌、96-99 墙上的告示牌（朝北南西东）：没有碰撞、不挡光，流体进不来
-enum { BEDROCK = 6, SAPLING = 8, LEAVES = 15, WATER = 16, LAVA = 32, FLUID_END = 48, PLACED_LEAVES = 50, GLASS = 51,
+enum { GRASS = 1, BEDROCK = 6, SAPLING = 8, LEAVES = 15, WATER = 16, LAVA = 32, FLUID_END = 48, PLACED_LEAVES = 50, GLASS = 51,
        DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115 };
 enum { CLEAN = 0, DIRTY_LIGHT = 1, DIRTY_BLOCK = 2 };   // 段状态：只有光照变了 / 方块变了（要在当帧重建）
 enum { QUEUE = 1 << 18, TOUCHED = 1 << 18, HASH = 1 << 19 };
@@ -61,7 +61,7 @@ static inline int at(int x, int y, int z) {   // 不在载入的范围里时是 
 }
 static inline int blockOf(int i) { return blockPage[i >> 12][i & 4095]; }
 static inline int block(int x, int y, int z) { int i = at(x, y, z); return i < 0 ? 0 : blockOf(i); }
-static inline int ticks(int b) { return b == LEAVES || b == SAPLING || b == RED_MUSHROOM || b == BROWN_MUSHROOM || hot(b); }
+static inline int ticks(int b) { return b == GRASS || b == LEAVES || b == SAPLING || b == RED_MUSHROOM || b == BROWN_MUSHROOM || hot(b); }
 static inline int inJs(int b) { return fluid(b) || plant(b) || torch(b); }
 
 // ---- 页 ----
@@ -284,11 +284,12 @@ void EXPORT(add_chunk)(int s, int cx, int cz) {
     else {
       for (int y = 15; y >= 0; y--) for (int c = 0; c < 256; c++) {
         int i = y * 256 + c, v = b[i], l = roof[c];
+        tick += ticks(v);
         if (opaque(v)) { sky[i] = SOLID; fire[i] = 0; roof[c] = 0; continue; }
         if (v == SLAB_TOP) l = 0;   // 上半格挡住上面来的光
         if (l && (l < 15 || dims(v))) l--;   // 只有露天的 15 向下不衰减
         sky[i] = l; roof[c] = v == SLAB ? 0 : l; fire[i] = emits(v);
-        open++; tick += ticks(v); js += inJs(v);
+        open++; js += inJs(v);
       }
       skyPage[sec] = keep(sky); glowPage[sec] = keep(fire);
       dirty[sec] = DIRTY_LIGHT;
