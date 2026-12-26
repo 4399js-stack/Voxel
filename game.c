@@ -15,9 +15,14 @@ enum { MINY = -64, TALL = 384, SEC = 16, NY = TALL / SEC, CHUNK = 256 * TALL, SL
 // 100 铁块、101 苔石、102 TNT、103 红砖块、104 书架；105 平滑石头台阶（下半格）、106 上半格、107 两块叠成的整格；
 // 108 黑曜石；110 立着的火把、111-114 墙上的火把（朝北南西东）：没有碰撞、不挡光，发出 14 级光；109 钻石矿石、115 钻石块；130-141 箱子（朝北南西东；单个、大箱子左半、右半各四个）：有碰撞、不挡光，网格在 JS 里画；120 火：没有碰撞、发出 15 级光，可以被别的方块顶掉；
 // 142-149 耕地（加上湿度 0-7）：高 15/16，挡光的方式和下半格台阶一样，露天的光穿过时减 1；150-157 小麦（加上生长阶段 0-7）；158-161 熔炉（朝北南西东），162-165 烧着的熔炉，发出 13 级光；
+// 117 红石矿石、118 亮着的红石矿石（发出 9 级光）、119 刷怪笼（有碰撞，透光但每格减 1）；
+// 200-214 是状态很多的方块：编号只说是哪一种，状态（0-255）存在另一页里。对外的编号是 512 + (种类 - 200) * 256 + 状态：
+//   200 圆石楼梯、201 橡木楼梯（朝向 + 倒着 4 + 形状 * 8：直、内左、内右、外左、外右）；202 铁门（和橡木门一样，0-15 下半、16-23 上半）；
+//   203 拉杆、204 石头按钮（0-3 墙上，4-7 地上，8-11 顶上，都加朝向；拉下、按下加 16）；205 石头压力板、206 橡木压力板（1 = 压下）；
+//   207 亮着、208 灭了的红石火把（0 立着，1-4 墙上；亮着发出 7 级光）；209-214 红石粉（信号 0-15 + 16 * 四边连法，北南西东各 0 不连、1 连、2 往上爬，逢三进一）
 // 80-95 立着的告示牌、96-99 墙上的告示牌（朝北南西东）：没有碰撞、不挡光，流体进不来
 enum { GRASS = 1, BEDROCK = 6, SAPLING = 8, LEAVES = 15, WATER = 16, LAVA = 32, FLUID_END = 48, PLACED_LEAVES = 50, GLASS = 51,
-       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, LADDER = 126, FIRE = 120, DOOR = 166, DOOR_UP = 182, RAIL = 190, RAIL_END = 200, DIAMOND_ORE = 109, CHEST = 130, CHEST_END = 142, FARM = 142, CROP = 150, CROP_END = 158, LIT_FURNACE = 162, FURNACE_END = 166 };
+       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, LADDER = 126, FIRE = 120, DOOR = 166, DOOR_UP = 182, RAIL = 190, RAIL_END = 200, DIAMOND_ORE = 109, CHEST = 130, CHEST_END = 142, FARM = 142, CROP = 150, CROP_END = 158, RED_ORE = 117, LIT_ORE = 118, CAGE = 119, WIDE = 200, WIDE_END = 215, STAIR = 200, STAIR_END = 202, IRON_DOOR = 202, LEVER = 203, BUTTON = 204, PLATE = 205, RED_TORCH = 207, WIRE = 209, LIT_FURNACE = 162, FURNACE_END = 166 };
 enum { CLEAN = 0, DIRTY_LIGHT = 1, DIRTY_BLOCK = 2 };   // 段状态：只有光照变了 / 方块变了（要在当帧重建）
 enum { QUEUE = 1 << 18, TOUCHED = 1 << 18, HASH = 1 << 19 };
 
@@ -54,14 +59,16 @@ static inline int torch(int b) { return b >= TORCH && b < TORCH_END; }
 static inline int rail(int b) { return b >= RAIL && b < RAIL_END; }
 // 贴着一条边的薄板：梯子、门。126-129 梯子（朝北南西东）；166-181 门的下半（朝向 + 开着 4 + 合页在右 8），182-189 门的上半（板子朝哪边 + 贴图反过来 4）；190-199 铁轨
 static inline int panel(int b) { return (b >= LADDER && b < LADDER + 4) || (b >= DOOR && b < RAIL); }
-static inline int thin(int b) { return plant(b) || sign(b) || torch(b) || rail(b); }
+static inline int wide(int b) { return b >= WIDE && b < WIDE_END; }
+static inline int stair(int b) { return b >= STAIR && b < STAIR_END; }
+static inline int thin(int b) { return plant(b) || sign(b) || torch(b) || rail(b) || (b >= LEVER && b < WIDE_END); }
 static inline int chest(int b) { return b >= CHEST && b < CHEST_END; }
-static inline int emits(int b) { return hot(b) || b == FIRE ? 15 : torch(b) ? 14 : b >= LIT_FURNACE && b < FURNACE_END ? 13 : b == BROWN_MUSHROOM; }   // 方块自己发的光
+static inline int emits(int b) { return hot(b) || b == FIRE ? 15 : torch(b) ? 14 : b >= LIT_FURNACE && b < FURNACE_END ? 13 : b == LIT_ORE ? 9 : b == RED_TORCH ? 7 : b == BROWN_MUSHROOM; }   // 方块自己发的光
 static inline int solid(int b) { return b && !thin(b) && !fluid(b) && b != FIRE; }          // 有碰撞
 static inline int halved(int b) { return b == SLAB || b == SLAB_TOP; }            // 只占半格
 static inline int low(int b) { return b == SLAB || farm(b); }                       // 底面是整面，顶面不到顶
-static inline int opaque(int b) { return solid(b) && !leafy(b) && b != GLASS && !halved(b) && !farm(b) && !chest(b) && !panel(b); }                  // 完全挡光
-static inline int dims(int b) { return fluid(b) || leafy(b) || farm(b); }                     // 露天的光穿过时也要减 1
+static inline int opaque(int b) { return solid(b) && !leafy(b) && b != GLASS && !halved(b) && !farm(b) && !chest(b) && !panel(b) && !wide(b) && b != CAGE; }                  // 完全挡光
+static inline int dims(int b) { return fluid(b) || leafy(b) || farm(b) || b == CAGE; }                     // 露天的光穿过时也要减 1
 // 区块所在的槽位，没有载入时是 -1
 static inline int slotOf(int cx, int cz) {
   int s = table[(cz & (TABLE - 1)) * TABLE + (cx & (TABLE - 1))];
@@ -74,8 +81,11 @@ static inline int at(int x, int y, int z) {   // 不在载入的范围里时是 
 }
 static inline int blockOf(int i) { return blockPage[i >> 12][i & 4095]; }
 static inline int block(int x, int y, int z) { int i = at(x, y, z); return i < 0 ? 0 : blockOf(i); }
-static inline int ticks(int b) { return b == GRASS || b == LEAVES || b == SAPLING || b == RED_MUSHROOM || b == BROWN_MUSHROOM || farm(b) || crop(b) || hot(b); }
-static inline int inJs(int b) { return fluid(b) || plant(b) || torch(b) || panel(b) || rail(b); }
+static inline int ticks(int b) { return b == GRASS || b == LEAVES || b == SAPLING || b == RED_MUSHROOM || b == BROWN_MUSHROOM || farm(b) || crop(b) || hot(b) || b == LIT_ORE; }
+static inline int inJs(int b) { return fluid(b) || plant(b) || torch(b) || panel(b) || rail(b) || wide(b); }
+static u8 *extPage[SECTIONS];   // 200-214 号方块的状态，一段里有这种方块时才单独占一页
+static inline int extOf(int i) { return extPage[i >> 12][i & 4095]; }
+static inline int wideOf(int i) { int b = blockOf(i); return b < WIDE || b >= WIDE_END ? b : 512 + (b - WIDE) * 256 + extOf(i); }
 
 // ---- 页 ----
 static inline int fixed(const u8 *p) { return p < &__heap_base; }
@@ -119,6 +129,7 @@ static inline int toInt(double v) { return __builtin_fabs(v) < 2147483648.0 ? (i
 static inline int floorInt(double v) { return toInt(__builtin_floor(v)); }
 
 int EXPORT(world_ptr)(void) { return (int)blockPage; }
+int EXPORT(ext_ptr)(void) { return (int)extPage; }
 int EXPORT(light_ptr)(void) { return (int)skyPage; }
 int EXPORT(glow_ptr)(void) { return (int)glowPage; }
 int EXPORT(ticky_ptr)(void) { return (int)ticky; }
@@ -138,7 +149,7 @@ void EXPORT(start)(void) {
   shapes();
   __builtin_memset(fullLight, 15, 4096); __builtin_memset(wall, SOLID, 4096);
   __builtin_memset(table, 255, sizeof table);
-  for (int i = 0; i < SECTIONS; i++) { blockPage[i] = glowPage[i] = noLight; skyPage[i] = fullLight; }
+  for (int i = 0; i < SECTIONS; i++) { blockPage[i] = glowPage[i] = extPage[i] = noLight; skyPage[i] = fullLight; }
 }
 
 // ---- 脏标记 ----
@@ -194,7 +205,17 @@ static inline int source(int L, int i) {
   return emits(blockOf(i));
 }
 // 光从 a 往方向 k 走进 b 时，会不会被半砖贴着的那一整面挡住；上半格和下半格左右相邻时也拼成一整面
-static inline int barred(int a, int b, int k) {
+// 八分之一格的占用：第 0 位 x、第 1 位 y、第 2 位 z 各取哪一半。stairOct：楼梯的每种状态
+static u8 stairOct[256];
+static inline int octs(int b, int i) { return stair(b) ? stairOct[extOf(i)] : low(b) ? 0x33 : b == SLAB_TOP ? 0xCC : 0; }
+static inline int barred(int a, int b, int k, int i, int j) {
+  if (stair(a) || stair(b)) {   // 两边贴着的那一面拼起来是不是满的
+    static const u8 AT[6] = { 0xAA, 0x55, 0x33, 0xCC, 0xF0, 0x0F };   // 东西下上南北
+    static const u8 STEP[6] = { 1, 1, 2, 2, 4, 4 };
+    int p = octs(a, i) & AT[k], q = octs(b, j) & AT[k ^ 1];
+    q = k == 0 || k == 3 || k == 4 ? q << STEP[k] : q >> STEP[k];
+    return (p | q) == AT[k];
+  }
   if (k == DOWN) return low(a) || b == SLAB_TOP;
   if (k == 3) return a == SLAB_TOP || low(b);
   return (low(a) && b == SLAB_TOP) || (a == SLAB_TOP && low(b));
@@ -209,7 +230,7 @@ static void spread(int L) {
       int j = neighbor(i, k);
       if (j < 0) continue;
       int b = blockOf(j), v = L == SKY && k == DOWN && l == 15 && !dims(b) ? 15 : l - 1;
-      if (v > 0 && lightOf(L, j) < v && !opaque(b) && !barred(from, b, k)) { setLight(L, j, v); push(j, v); }
+      if (v > 0 && lightOf(L, j) < v && !opaque(b) && !barred(from, b, k, i, j)) { setLight(L, j, v); push(j, v); }
     }
   }
 }
@@ -326,8 +347,8 @@ void EXPORT(drop_chunk)(int s) {
   if (*t == s) *t = -1;
   for (int k = 0; k < 4; k++) if (links[s][k] >= 0) links[links[s][k]][k ^ 1] = -1;
   for (int i = s * NY; i < (s + 1) * NY; i++) {
-    freePage(blockPage[i]); freePage(skyPage[i]); freePage(glowPage[i]);
-    blockPage[i] = glowPage[i] = noLight; skyPage[i] = fullLight;
+    freePage(blockPage[i]); freePage(skyPage[i]); freePage(glowPage[i]); freePage(extPage[i]);
+    blockPage[i] = glowPage[i] = extPage[i] = noLight; skyPage[i] = fullLight;
     for (int L = 0; L < 3; L++) stamp(L, i);
     dirty[i] = CLEAN;
   }
@@ -335,11 +356,26 @@ void EXPORT(drop_chunk)(int s) {
 }
 
 // ---- 方块 ----
-int EXPORT(get_block)(int x, int y, int z) { return block(x, y, z); }
+int EXPORT(get_block)(int x, int y, int z) { int i = at(x, y, z); return i < 0 ? 0 : wideOf(i); }
 void EXPORT(set_block)(int x, int y, int z, int b) {
   int i = at(x, y, z);
   if (i < 0) return;
   int old = blockOf(i), sec = i >> 12;
+  if (b >= 512) {
+    int e = b & 255, was = extOf(i);
+    b = WIDE + ((b - 512) >> 8);
+    if (was != e) {
+      if (fixed(extPage[sec])) { u8 *own = newPage(extPage[sec]); if (!own) return; extPage[sec] = own; }
+      extPage[sec][i & 4095] = e;
+      pageStamp[0][sec] = ++stampNow;
+    }
+    if (old == b) {   // 只是状态变了
+      if (was == e) return;
+      markBlock(x, y, z);
+      if (lit && stair(b)) { updateLight(SKY, i); updateLight(GLOW, i); }
+      return;
+    }
+  }
   if (old == (u8)b) return;
   put(blockPage, i, b);
   if (blockOf(i) != (u8)b) return;
@@ -348,7 +384,7 @@ void EXPORT(set_block)(int x, int y, int z, int b) {
   if (!lit) return;
   // 不透明、半透光（流体和树叶）、空气之间变化才影响天空光；不透明或发的光有变化才影响方块光
   int was = opaque(old), now = opaque(b);
-  int slab = halved(old) || halved(b) || farm(old) != farm(b);
+  int slab = halved(old) || halved(b) || farm(old) != farm(b) || stair(old) || stair(b);
   if (was != now || slab || dims(old) != dims(b)) updateLight(SKY, i);
   if (was != now || slab || emits(old) != emits(b)) updateLight(GLOW, i);
 }
@@ -834,14 +870,15 @@ void EXPORT(caverns)(int cx, int cz) {
 static const struct { int block, size, tries, low, high, peak, hide; } VEINS[] = {
   { 3, 33, 70, 0, 160, 0 }, { 10, 33, 140, -64, 320, 0 }, { 11, 17, 200, 0, 192, 1, 50 }, { 12, 9, 100, -24, 56, 1 }, { 12, 4, 100, -64, 72, 0 },
   { 13, 9, 40, -64, 32, 1, 50 }, { 13, 9, 5, -64, -48, 0, 50 },
-  { DIAMOND_ORE, 4, 70, -144, 16, 1, 50 }, { DIAMOND_ORE, 8, 20, -64, -4, 0, 50 }, { DIAMOND_ORE, 12, 1, -144, 16, 1, 70 }, { DIAMOND_ORE, 8, 40, -144, 16, 1, 100 } };   // 钻石只在地形版本 7（caves = 2）里有
+  { DIAMOND_ORE, 4, 70, -144, 16, 1, 50 }, { DIAMOND_ORE, 8, 20, -64, -4, 0, 50 }, { DIAMOND_ORE, 12, 1, -144, 16, 1, 70 }, { DIAMOND_ORE, 8, 40, -144, 16, 1, 100 },
+  { RED_ORE, 8, 40, -64, 15, 0, 0 }, { RED_ORE, 8, 80, -96, -32, 1, 0 } };   // 钻石从地形版本 7（caves = 2）起有，红石从 8（caves = 3）起有
 // 区块 (cx, cz) 的矿脉写进草稿。草稿的最小角是 (x0, low, z0)，n x n 格，到 high - 1 层；top 以上没有石头，不用试
 void EXPORT(veins)(int seed, int cx, int cz, int x0, int z0, int n, int low, int high, int top, int caves) {
   u32 own = (u32)cx * 0x4F9939F5u ^ (u32)cz * 0x1EF1565Bu ^ ((u32)seed ^ 0x66u) * 0x297A2D39u;
   own = (own ^ own >> 15) * 0x2C1B3C6Du; own ^= own >> 13;
   int layer = n * n;
   for (int v = 0; v < (int)(sizeof VEINS / sizeof *VEINS); v++) {
-    if (VEINS[v].block == DIAMOND_ORE && caves < 2) continue;
+    if ((VEINS[v].block == DIAMOND_ORE && caves < 2) || (VEINS[v].block == RED_ORE && caves < 3)) continue;
     dice = own + v * 0x9E3779B9u;
     int size = VEINS[v].size, count = (int)((float)VEINS[v].tries / 10 + rnd()), span = VEINS[v].high - VEINS[v].low;
     for (int t = 0; t < count; t++) {
@@ -871,6 +908,34 @@ void EXPORT(take)(int n, int a, int c, int low, int high) {
 }
 
 static u8 kinds[256], forms[256][6];   // 见“碰撞”
+// 200-214 号方块由几个长方体拼成，各种状态的都先列好
+struct Form { u8 n, box[9][6]; };
+static struct Form stairForm[256], doorForm[24], leverForm[256], buttonForm[256], plateForm, wireForm[81];
+static const struct Form *formOf(int b, int e) {
+  return stair(b) ? &stairForm[e] : b == IRON_DOOR ? &doorForm[e < 24 ? e : 0] : b == LEVER ? &leverForm[e] : b == BUTTON ? &buttonForm[e] : b < RED_TORCH ? &plateForm : b >= WIRE ? &wireForm[(((b - WIRE) << 8 | e) >> 4) % 81] : 0;
+}
+static inline int solidAt(int x, int y, int z);
+static inline int extAt(int x, int y, int z) { int i = at(x, y, z); return i < 0 ? 0 : extOf(i); }
+int EXPORT(form_of)(int id) { const struct Form *f = id < 512 ? 0 : formOf(WIDE + ((id - 512) >> 8), id & 255); return (int)f; }
+// 射线碰到几个长方体里最近的那个
+static int hitForm(const struct Form *f, const double *o, const double *d, const int *c, double reach, int *normal) {
+  double best = 1e9; int got = 0;
+  for (int n = 0; n < f->n; n++) {
+    double in = -1e9, out = 1e9; int axis = -1, miss = 0;
+    for (int a = 0; a < 3; a++) {
+      double lo = c[a] + f->box[n][a] / 16.0, hi = c[a] + f->box[n][a + 3] / 16.0;
+      if (__builtin_fabs(d[a]) < 0.000001) { if (o[a] < lo || o[a] > hi) miss = 1; continue; }
+      double t0 = (lo - o[a]) / d[a], t1 = (hi - o[a]) / d[a];
+      if (t0 > t1) { double t = t0; t0 = t1; t1 = t; }
+      if (t0 > in) { in = t0; axis = a; }
+      if (t1 < out) out = t1;
+    }
+    if (miss || in > out || out < 0 || in > reach || axis < 0 || in >= best) continue;
+    best = in; got = 1;
+    for (int a = 0; a < 3; a++) normal[a] = a == axis ? (d[a] > 0 ? -1 : 1) : 0;
+  }
+  return got;
+}
 // ---- 射线检测 ----
 // 花按所在的 x、z 随机偏开最多 1/4 格（原版的算法）。返回 0-255：低 4 位是 x，高 4 位是 z，每份 1/30 格，7.5 是正中
 int EXPORT(plant_shift)(int x, int z) {
@@ -880,6 +945,8 @@ int EXPORT(plant_shift)(int x, int z) {
 }
 // 选取框（像素）：小麦每长一个阶段高 2，耕地高 15，树苗 12x12x12，花 6x10x6，蘑菇 6x6x6，立着的告示牌 8x16x8，墙上的告示牌 16x8x2。射线打中时返回 1，并给出打中的是哪一面
 static int hitThin(int b, const double *o, const double *d, const int *c, double reach, int *normal) {
+  if (b == RED_TORCH || b == RED_TORCH + 1) b = TORCH + extAt(c[0], c[1], c[2]) % 5;
+  else if (wide(b)) return hitForm(formOf(b, extAt(c[0], c[1], c[2])), o, d, c, reach, normal);
   int s = b == DANDELION || b == POPPY ? plant_shift(c[0], c[2]) : -1;
   double half = b == SAPLING ? 0.375 : 0.1875, tall = b == SAPLING ? 0.75 : s >= 0 ? 0.625 : 0.375;
   double mid[3] = { s < 0 ? 0.5 : 0.25 + (double)(s & 15) / 30.0, 0, s < 0 ? 0.5 : 0.25 + (double)(s >> 4) / 30.0 };
@@ -939,13 +1006,13 @@ void EXPORT(raycast)(double ox, double oy, double oz, double dx, double dy, doub
   if (!(reach >= 0.0)) return;
   for (;;) {
     int b = block(c[0], c[1], c[2]);
-    if (solid(b) && !halved(b) && !farm(b) && !chest(b) && !panel(b)) {
+    if (solid(b) && !halved(b) && !farm(b) && !chest(b) && !panel(b) && !wide(b)) {
       state[5] = 1;
       for (int a = 0; a < 3; a++) { state[6 + a] = (double)c[a]; state[9 + a] = (double)p[a]; }
       return;
     }
     int normal[3];
-    if ((thin(b) || halved(b) || farm(b) || chest(b) || panel(b) || b == FIRE) && hitThin(b, o, d, c, reach, normal)) {
+    if ((thin(b) || halved(b) || farm(b) || chest(b) || panel(b) || wide(b) || b == FIRE) && hitThin(b, o, d, c, reach, normal)) {
       state[5] = 1;
       for (int a = 0; a < 3; a++) { state[6 + a] = (double)c[a]; state[9 + a] = (double)(c[a] + (b == FIRE ? 0 : normal[a])); }   // 点着火放方块时直接顶掉火
       return;
@@ -970,6 +1037,13 @@ double EXPORT(camera_dist)(double ox, double oy, double oz, double dx, double dy
         double q[3] = { x + (k & 1 ? 0.15 : -0.15) - cx, y + (k & 2 ? 0.15 : -0.15) - cy, z + (k & 4 ? 0.15 : -0.15) - cz };
         if (q[0] < forms[b][0] / 16.0 || q[0] > forms[b][3] / 16.0 || q[2] < forms[b][2] / 16.0 || q[2] > forms[b][5] / 16.0) continue;
       }
+      if (b == IRON_DOOR || stair(b)) {
+        const struct Form *f = formOf(b, extAt(cx, cy, cz));
+        double q[3] = { (x + (k & 1 ? 0.15 : -0.15) - cx) * 16, (y + (k & 2 ? 0.15 : -0.15) - cy) * 16, (z + (k & 4 ? 0.15 : -0.15) - cz) * 16 };
+        int in = 0;
+        for (int n = 0; n < f->n; n++) { const u8 *g = f->box[n]; in |= q[0] >= g[0] && q[0] <= g[3] && q[1] >= g[1] && q[1] <= g[4] && q[2] >= g[2] && q[2] <= g[5]; }
+        if (!in) continue;
+      }
       if (solid(b) && b != GLASS) return t + -0.1;   // 镜头能穿过玻璃
     }
   }
@@ -979,12 +1053,57 @@ double EXPORT(camera_dist)(double ox, double oy, double oz, double dx, double dy
 // ---- 碰撞 ----
 // 所有会动的东西（玩家、生物、掉落物、经验球、TNT、粒子）用同一套：把要经过的地方有碰撞的方块收成一张盒子的表，再逐轴求能走多远
 // 外形以 1/16 格为单位；kinds：1 整块，2 外形不满一格，4 流体或火
+static void add(struct Form *f, int x0, int y0, int z0, int x1, int y1, int z1) { u8 *g = f->box[f->n++]; g[0] = x0; g[1] = y0; g[2] = z0; g[3] = x1; g[4] = y1; g[5] = z1; }
+static void wideShapes(void) {
+  static const u8 RIGHT[4] = { 3, 2, 0, 1 }, HALF[4][4] = { { 0, 0, 16, 8 }, { 0, 8, 16, 16 }, { 0, 0, 8, 16 }, { 8, 0, 16, 16 } };   // 北南西东各半格：x0 z0 x1 z1
+  for (int e = 0; e < 40; e++) {
+    struct Form *f = &stairForm[e];
+    int d = e & 3, top = e >> 2 & 1, shape = e >> 3, y0 = top ? 0 : 8, y1 = y0 + 8, r = RIGHT[d], l = r ^ 1;
+    add(f, 0, top ? 8 : 0, 0, 16, top ? 16 : 8, 16);
+    const u8 *h = HALF[d], *back = HALF[d ^ 1], *side = HALF[shape == 1 || shape == 3 ? l : r];
+    if (shape < 3) add(f, h[0], y0, h[1], h[2], y1, h[3]);
+#define LOW(a, b) ((a) < (b) ? (a) : (b))
+#define TOP(a, b) ((a) > (b) ? (a) : (b))
+    if (shape) { const u8 *k = shape < 3 ? back : h; add(f, TOP(k[0], side[0]), y0, TOP(k[1], side[1]), LOW(k[2], side[2]), y1, LOW(k[3], side[3])); }
+    int o = 0;
+    for (int n = 0; n < f->n; n++) for (int k = 0; k < 8; k++) { const u8 *g = f->box[n]; int x = (k & 1) * 8 + 4, y = (k >> 1 & 1) * 8 + 4, z = (k >> 2) * 8 + 4; if (x > g[0] && x < g[3] && y > g[1] && y < g[4] && z > g[2] && z < g[5]) o |= 1 << k; }
+    stairOct[e] = o;
+  }
+  for (int e = 40; e < 256; e++) { stairForm[e] = stairForm[e % 40]; stairOct[e] = stairOct[e % 40]; }
+  for (int n = 0; n < 24; n++) {
+    int d = n >= 16 ? n & 3 : !(n & 4) ? n & 3 : n & 8 ? RIGHT[n & 3] ^ 1 : RIGHT[n & 3];
+    add(&doorForm[n], d == 2 ? 13 : 0, 0, d == 0 ? 13 : 0, d == 3 ? 3 : 16, 16, d == 1 ? 3 : 16);
+  }
+  for (int e = 0; e < 256; e++) {
+    int d = e & 3, k = (e >> 2 & 3) % 3, far = !(d & 1), t = e & 16 ? 1 : 2;   // far：贴着坐标大的那一侧
+    struct Form *f = &leverForm[e], *b = &buttonForm[e];
+    if (!k) {
+      if (d < 2) { add(f, 5, 4, far ? 10 : 0, 11, 12, far ? 16 : 6); add(b, 5, 6, far ? 16 - t : 0, 11, 10, far ? 16 : t); }
+      else { add(f, far ? 10 : 0, 4, 5, far ? 16 : 6, 12, 11); add(b, far ? 16 - t : 0, 6, 5, far ? 16 : t, 10, 11); }
+    } else {
+      int y = k == 1 ? 0 : 10, by = k == 1 ? 0 : 16 - t;
+      if (d < 2) { add(f, 5, y, 4, 11, y + 6, 12); add(b, 5, by, 6, 11, by + t, 10); }
+      else { add(f, 4, y, 5, 12, y + 6, 11); add(b, 6, by, 5, 10, by + t, 11); }
+    }
+  }
+  add(&plateForm, 1, 0, 1, 15, 1, 15);
+  for (int c = 0; c < 81; c++) {
+    struct Form *f = &wireForm[c];
+    int side[4] = { c % 3, c / 3 % 3, c / 9 % 3, c / 27 };
+    add(f, 3, 0, 3, 13, 1, 13);
+    for (int d = 0; d < 4; d++) if (side[d]) {
+      add(f, d == 2 ? 0 : 3, 0, d == 0 ? 0 : 3, d == 3 ? 16 : 13, 1, d == 1 ? 16 : 13);
+      if (side[d] == 2) add(f, d == 2 ? 0 : d == 3 ? 15 : 3, 0, d == 0 ? 0 : d == 1 ? 15 : 3, d == 3 ? 16 : d == 2 ? 1 : 13, 16, d == 1 ? 16 : d == 0 ? 1 : 13);
+    }
+  }
+}
 static void shapes(void) {
   static const u8 RIGHT[4] = { 3, 2, 0, 1 };
+  wideShapes();
   for (int b = 0; b < 256; b++) {
     u8 *f = forms[b];
     f[0] = f[1] = f[2] = 0; f[3] = f[4] = f[5] = 16;
-    int part = halved(b) || farm(b) || chest(b) || panel(b);
+    int part = halved(b) || farm(b) || chest(b) || panel(b) || b == IRON_DOOR || stair(b);
     kinds[b] = solid(b) ? part ? 2 : 1 : fluid(b) || b == FIRE ? 4 : 0;
     if (b == SLAB) f[4] = 8;
     if (b == SLAB_TOP) f[1] = 8;
@@ -1055,7 +1174,11 @@ static int collect(int x0, int y0, int z0, int x1, int y1, int z1) {
       if (c && c->any & 3) for (; y <= end; y++) for (int z = za; z <= zb; z++) {
         int r = ((y - MINY) & 15) << 4 | (z & 15), full = c->full[r] & mask, part = c->part[r] & mask;
         for (; full; full &= full - 1) if (!addBox(cx * 16 + __builtin_ctz(full), y, z, WHOLE)) return 0;
-        for (; part; part &= part - 1) { int x = __builtin_ctz(part); if (!addBox(cx * 16 + x, y, z, forms[c->page[r << 4 | x]])) return 0; }
+        for (; part; part &= part - 1) { int x = __builtin_ctz(part); int id = c->page[r << 4 | x];
+          if (id < WIDE) { if (!addBox(cx * 16 + x, y, z, forms[id])) return 0; continue; }
+          const struct Form *f = formOf(id, extPage[s * NY + k][r << 4 | x]);
+          for (int n = 0; n < f->n; n++) if (!addBox(cx * 16 + x, y, z, f->box[n])) return 0;
+        }
       }
       y = end + 1;
     }
@@ -1160,8 +1283,10 @@ int EXPORT(box_blocked)(double x0, double y0, double z0, double x1, double y1, d
         if (o->full[r] & mask) return 1;
         for (; part; part &= part - 1) {
           int i = __builtin_ctz(part), x = cx * 16 + i;
-          const u8 *f = forms[o->page[r << 4 | i]];
-          if (x0 + GAP < x + f[3] / 16.0 && x1 - GAP > x + f[0] / 16.0 && y0 + GAP < y + f[4] / 16.0 && y1 - GAP > y + f[1] / 16.0 && z0 + GAP < z + f[5] / 16.0 && z1 - GAP > z + f[2] / 16.0) return 1;
+          int id = o->page[r << 4 | i], n = 1;
+          const u8 *f = forms[id];
+          if (id >= WIDE) { const struct Form *g = formOf(id, extPage[o->sec][r << 4 | i]); n = g->n; f = g->box[0]; }
+          for (; n--; f += 6) if (x0 + GAP < x + f[3] / 16.0 && x1 - GAP > x + f[0] / 16.0 && y0 + GAP < y + f[4] / 16.0 && y1 - GAP > y + f[1] / 16.0 && z0 + GAP < z + f[5] / 16.0 && z1 - GAP > z + f[2] / 16.0) return 1;
         }
       }
     }
@@ -1226,7 +1351,12 @@ double EXPORT(ray_block)(double ox, double oy, double oz, double dx, double dy, 
   for (int n = 0; ; n++) {
     int b = solidAt(c[0], c[1], c[2]), k = kinds[b];
     if (k == 1) return t;
-    if (k == 2) { double at = rayForm(o, d, c, forms[b]); if (at >= 0) return at; }
+    if (k == 2 && b >= WIDE) {
+      const struct Form *f = formOf(b, extAt(c[0], c[1], c[2]));
+      double near = 2;
+      for (int i = 0; i < f->n; i++) { double at = rayForm(o, d, c, f->box[i]); if (at >= 0 && at < near) near = at; }
+      if (near < 2) return near;
+    } else if (k == 2) { double at = rayForm(o, d, c, forms[b]); if (at >= 0) return at; }
     if (n == 200) return -1;
     int a = next[0] < next[1] ? next[0] < next[2] ? 0 : 2 : next[1] < next[2] ? 1 : 2;
     t = next[a];
@@ -1345,7 +1475,7 @@ static void gather(int s, int y0) {
   }
 }
 static inline int cell(const int *p) { return nearL[spot(p)]; }
-static inline int shut(const int *p) { int b = nearB[spot(p)]; return solid(b) && b != GLASS && !halved(b) && !farm(b) && !chest(b) && !panel(b); }   // 遮蔽：有完整碰撞的方块都算，包括树叶，玻璃除外
+static inline int shut(const int *p) { int b = nearB[spot(p)]; return solid(b) && b != GLASS && !halved(b) && !farm(b) && !chest(b) && !panel(b) && !wide(b); }   // 遮蔽：有完整碰撞的方块都算，包括树叶，玻璃除外
 static inline int warm(const int *p) { return nearG[spot(p)]; }
 // 实心格的亮度算 0。正前方任一种亮度大于 2 时，亮度为 0 的格子改用正前方的（原版 smoothBlend 的规则）
 static inline int shine(int l, int front, int bright) { return l != SOLID && l ? l : bright ? front : 0; }
@@ -1427,7 +1557,7 @@ int EXPORT(build_section)(int i) {
   gather(s, y0);
   for (int y = y0; y < y0 + SEC; y++) for (int z = z0; z < z0 + SEC; z++) for (int x = x0; x < x0 + SEC; x++) {
     int here[3] = { x, y, z }, b = nearB[spot(here)];
-    if (!solid(b) || chest(b) || panel(b)) continue;   // 流体的网格在 JS 里生成
+    if (!solid(b) || chest(b) || panel(b) || wide(b)) continue;   // 流体的网格在 JS 里生成
     for (int f = 0; f < 6; f++) {
       int axis = f >> 1, dir = f & 1 ? -1 : 1, first = FIRST[f], second = 3 - axis - first;
       int front[3] = { x, y, z };
