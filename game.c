@@ -13,9 +13,10 @@ enum { MINY = -64, TALL = 384, SEC = 16, NY = TALL / SEC, CHUNK = 256 * TALL, SL
 // 54-69 羊毛；70 蒲公英、71 虞美人、72 红色蘑菇、73 棕色蘑菇（和树苗一样不挡光、没有碰撞，棕色蘑菇发出 1 级光）；74 金块；
 // 100 铁块、101 苔石、102 TNT、103 红砖块、104 书架；105 平滑石头台阶（下半格）、106 上半格、107 两块叠成的整格；
 // 108 黑曜石；110 立着的火把、111-114 墙上的火把（朝北南西东）：没有碰撞、不挡光，发出 14 级光；109 钻石矿石、115 钻石块；130-141 箱子（朝北南西东；单个、大箱子左半、右半各四个）：有碰撞、不挡光，网格在 JS 里画；120 火：没有碰撞、发出 15 级光，可以被别的方块顶掉；
+// 142-149 耕地（加上湿度 0-7）：高 15/16，挡光的方式和下半格台阶一样，露天的光穿过时减 1；150-157 小麦（加上生长阶段 0-7）；
 // 80-95 立着的告示牌、96-99 墙上的告示牌（朝北南西东）：没有碰撞、不挡光，流体进不来
 enum { GRASS = 1, BEDROCK = 6, SAPLING = 8, LEAVES = 15, WATER = 16, LAVA = 32, FLUID_END = 48, PLACED_LEAVES = 50, GLASS = 51,
-       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, FIRE = 120, DIAMOND_ORE = 109, CHEST = 130, CHEST_END = 142 };
+       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, FIRE = 120, DIAMOND_ORE = 109, CHEST = 130, CHEST_END = 142, FARM = 142, CROP = 150, CROP_END = 158 };
 enum { CLEAN = 0, DIRTY_LIGHT = 1, DIRTY_BLOCK = 2 };   // 段状态：只有光照变了 / 方块变了（要在当帧重建）
 enum { QUEUE = 1 << 18, TOUCHED = 1 << 18, HASH = 1 << 19 };
 
@@ -40,7 +41,9 @@ static int head, tail, touchedCount, lit;
 static inline int fluid(int b) { return b >= WATER && b < FLUID_END; }
 static inline int hot(int b) { return b >= LAVA && b < FLUID_END; }
 static inline int leafy(int b) { return b == LEAVES || b == PLACED_LEAVES; }
-static inline int plant(int b) { return b == SAPLING || (b >= DANDELION && b <= BROWN_MUSHROOM); }
+static inline int crop(int b) { return b >= CROP && b < CROP_END; }
+static inline int farm(int b) { return b >= FARM && b < CROP; }
+static inline int plant(int b) { return b == SAPLING || (b >= DANDELION && b <= BROWN_MUSHROOM) || crop(b); }
 static inline int sign(int b) { return b >= SIGN && b < SIGN_END; }
 static inline int torch(int b) { return b >= TORCH && b < TORCH_END; }
 static inline int thin(int b) { return plant(b) || sign(b) || torch(b); }
@@ -48,8 +51,9 @@ static inline int chest(int b) { return b >= CHEST && b < CHEST_END; }
 static inline int emits(int b) { return hot(b) || b == FIRE ? 15 : torch(b) ? 14 : b == BROWN_MUSHROOM; }   // 方块自己发的光
 static inline int solid(int b) { return b && !thin(b) && !fluid(b) && b != FIRE; }          // 有碰撞
 static inline int halved(int b) { return b == SLAB || b == SLAB_TOP; }            // 只占半格
-static inline int opaque(int b) { return solid(b) && !leafy(b) && b != GLASS && !halved(b) && !chest(b); }                  // 完全挡光
-static inline int dims(int b) { return fluid(b) || leafy(b); }                     // 露天的光穿过时也要减 1
+static inline int low(int b) { return b == SLAB || farm(b); }                       // 底面是整面，顶面不到顶
+static inline int opaque(int b) { return solid(b) && !leafy(b) && b != GLASS && !halved(b) && !farm(b) && !chest(b); }                  // 完全挡光
+static inline int dims(int b) { return fluid(b) || leafy(b) || farm(b); }                     // 露天的光穿过时也要减 1
 // 区块所在的槽位，没有载入时是 -1
 static inline int slotOf(int cx, int cz) {
   int s = table[(cz & (TABLE - 1)) * TABLE + (cx & (TABLE - 1))];
@@ -62,7 +66,7 @@ static inline int at(int x, int y, int z) {   // 不在载入的范围里时是 
 }
 static inline int blockOf(int i) { return blockPage[i >> 12][i & 4095]; }
 static inline int block(int x, int y, int z) { int i = at(x, y, z); return i < 0 ? 0 : blockOf(i); }
-static inline int ticks(int b) { return b == GRASS || b == LEAVES || b == SAPLING || b == RED_MUSHROOM || b == BROWN_MUSHROOM || hot(b); }
+static inline int ticks(int b) { return b == GRASS || b == LEAVES || b == SAPLING || b == RED_MUSHROOM || b == BROWN_MUSHROOM || farm(b) || crop(b) || hot(b); }
 static inline int inJs(int b) { return fluid(b) || plant(b) || torch(b); }
 
 // ---- 页 ----
@@ -178,10 +182,9 @@ static inline int source(int L, int i) {
 }
 // 光从 a 往方向 k 走进 b 时，会不会被半砖贴着的那一整面挡住；上半格和下半格左右相邻时也拼成一整面
 static inline int barred(int a, int b, int k) {
-  if (!halved(a) && !halved(b)) return 0;
-  if (k == DOWN) return a == SLAB || b == SLAB_TOP;
-  if (k == 3) return a == SLAB_TOP || b == SLAB;
-  return halved(a) && halved(b) && a != b;
+  if (k == DOWN) return low(a) || b == SLAB_TOP;
+  if (k == 3) return a == SLAB_TOP || low(b);
+  return (low(a) && b == SLAB_TOP) || (a == SLAB_TOP && low(b));
 }
 static void spread(int L) {
   while (head != tail) {
@@ -289,7 +292,7 @@ void EXPORT(add_chunk)(int s, int cx, int cz) {
         if (opaque(v)) { sky[i] = SOLID; fire[i] = 0; roof[c] = 0; continue; }
         if (v == SLAB_TOP) l = 0;   // 上半格挡住上面来的光
         if (l && (l < 15 || dims(v))) l--;   // 只有露天的 15 向下不衰减
-        sky[i] = l; roof[c] = v == SLAB ? 0 : l; fire[i] = emits(v);
+        sky[i] = l; roof[c] = low(v) ? 0 : l; fire[i] = emits(v);
         open++; js += inJs(v);
       }
       skyPage[sec] = keep(sky); glowPage[sec] = keep(fire);
@@ -329,7 +332,7 @@ void EXPORT(set_block)(int x, int y, int z, int b) {
   if (!lit) return;
   // 不透明、半透光（流体和树叶）、空气之间变化才影响天空光；不透明或发的光有变化才影响方块光
   int was = opaque(old), now = opaque(b);
-  int slab = halved(old) || halved(b);
+  int slab = halved(old) || halved(b) || farm(old) != farm(b);
   if (was != now || slab || dims(old) != dims(b)) updateLight(SKY, i);
   if (was != now || slab || emits(old) != emits(b)) updateLight(GLOW, i);
 }
@@ -858,7 +861,7 @@ int EXPORT(plant_shift)(int x, int z) {
   l = (long long)((unsigned long long)l * (unsigned long long)l * 42317861ull + (unsigned long long)l * 11ull) >> 16;
   return (int)(l & 15) | (int)(l >> 8 & 15) << 4;
 }
-// 选取框（像素）：树苗 12x12x12，花 6x10x6，蘑菇 6x6x6，立着的告示牌 8x16x8，墙上的告示牌 16x8x2。射线打中时返回 1，并给出打中的是哪一面
+// 选取框（像素）：小麦每长一个阶段高 2，耕地高 15，树苗 12x12x12，花 6x10x6，蘑菇 6x6x6，立着的告示牌 8x16x8，墙上的告示牌 16x8x2。射线打中时返回 1，并给出打中的是哪一面
 static int hitThin(int b, const double *o, const double *d, const int *c, double reach, int *normal) {
   int s = b == DANDELION || b == POPPY ? plant_shift(c[0], c[2]) : -1;
   double half = b == SAPLING ? 0.375 : 0.1875, tall = b == SAPLING ? 0.75 : s >= 0 ? 0.625 : 0.375;
@@ -867,6 +870,8 @@ static int hitThin(int b, const double *o, const double *d, const int *c, double
   for (int a = 0; a < 3; a++) {
     box0[a] = a == 1 ? 0.0 : mid[a] - half; box1[a] = a == 1 ? tall : mid[a] + half;
     if (halved(b)) { box0[a] = a == 1 && b == SLAB_TOP ? 0.5 : 0.0; box1[a] = a == 1 && b == SLAB ? 0.5 : 1.0; }
+    if (farm(b)) { box0[a] = 0; box1[a] = a == 1 ? 0.9375 : 1; }
+    if (crop(b)) { box0[a] = 0; box1[a] = a == 1 ? (b - CROP + 1) * 0.125 : 1; }
     if (sign(b)) { box0[a] = a == 1 ? 0.0 : 0.25; box1[a] = a == 1 ? 1.0 : 0.75; }
   }
   if (b == FIRE) for (int a = 0; a < 3; a++) { box0[a] = 0; box1[a] = a == 1 && solid(block(c[0], c[1] - 1, c[2])) ? 0.0625 : 1; }
@@ -916,13 +921,13 @@ void EXPORT(raycast)(double ox, double oy, double oz, double dx, double dy, doub
   if (!(reach >= 0.0)) return;
   for (;;) {
     int b = block(c[0], c[1], c[2]);
-    if (solid(b) && !halved(b) && !chest(b)) {
+    if (solid(b) && !halved(b) && !farm(b) && !chest(b)) {
       state[5] = 1;
       for (int a = 0; a < 3; a++) { state[6 + a] = (double)c[a]; state[9 + a] = (double)p[a]; }
       return;
     }
     int normal[3];
-    if ((thin(b) || halved(b) || chest(b) || b == FIRE) && hitThin(b, o, d, c, reach, normal)) {
+    if ((thin(b) || halved(b) || farm(b) || chest(b) || b == FIRE) && hitThin(b, o, d, c, reach, normal)) {
       state[5] = 1;
       for (int a = 0; a < 3; a++) { state[6 + a] = (double)c[a]; state[9 + a] = (double)(c[a] + (b == FIRE ? 0 : normal[a])); }   // 点着火放方块时直接顶掉火
       return;
@@ -942,6 +947,7 @@ double EXPORT(camera_dist)(double ox, double oy, double oz, double dx, double dy
       int cx = floorInt(x + (k & 1 ? 0.15 : -0.15)), cy = floorInt(y + (k & 2 ? 0.15 : -0.15)), cz = floorInt(z + (k & 4 ? 0.15 : -0.15));
       int b = block(cx, cy, cz);
       if (halved(b) && (y + (k & 2 ? 0.15 : -0.15) - cy > 0.5) == (b == SLAB)) continue;
+      if (farm(b) && y + (k & 2 ? 0.15 : -0.15) - cy > 0.9375) continue;
       if (solid(b) && b != GLASS) return t + -0.1;   // 镜头能穿过玻璃
     }
   }
@@ -974,7 +980,7 @@ static void gather(int s, int y0) {
   }
 }
 static inline int cell(const int *p) { return nearL[spot(p)]; }
-static inline int shut(const int *p) { int b = nearB[spot(p)]; return solid(b) && b != GLASS && !halved(b) && !chest(b); }   // 遮蔽：有完整碰撞的方块都算，包括树叶，玻璃除外
+static inline int shut(const int *p) { int b = nearB[spot(p)]; return solid(b) && b != GLASS && !halved(b) && !farm(b) && !chest(b); }   // 遮蔽：有完整碰撞的方块都算，包括树叶，玻璃除外
 static inline int warm(const int *p) { return nearG[spot(p)]; }
 // 实心格的亮度算 0。正前方任一种亮度大于 2 时，亮度为 0 的格子改用正前方的（原版 smoothBlend 的规则）
 static inline int shine(int l, int front, int bright) { return l != SOLID && l ? l : bright ? front : 0; }
@@ -1062,11 +1068,12 @@ int EXPORT(build_section)(int i) {
       int front[3] = { x, y, z };
       front[axis] += dir;
       int facing = nearB[spot(front)];
-      int inner = (b == SLAB && f == 2) || (b == SLAB_TOP && f == 3);   // 半砖在半格高处的那一面：总要画，亮度取自己这一格
+      int inner = (low(b) && f == 2) || (b == SLAB_TOP && f == 3);   // 半砖在半格高处的那一面：总要画，亮度取自己这一格
       if (inner) front[1] = y;
       else {
-        if (opaque(facing) || (f == 2 && facing == SLAB) || (f == 3 && facing == SLAB_TOP)) continue;
+        if (opaque(facing) || (f == 2 && low(facing)) || (f == 3 && facing == SLAB_TOP)) continue;
         if (halved(b) && f != 2 && f != 3 && facing == b) continue;
+        if (farm(b) && f != 2 && f != 3 && farm(facing)) continue;
       }
       if (b == GLASS && facing == GLASS) continue;   // 相连的玻璃之间没有面
       if (!holes && leafy(b) && leafy(facing)) continue;   // 不透视时，树叶之间的面看不到
@@ -1092,7 +1099,7 @@ int EXPORT(build_section)(int i) {
       }
       for (int i = 0; i < 6; i++) {
         const u8 *c = FACES[f][ORDER[i]];
-        float high = !halved(b) ? c[1] : b == SLAB ? c[1] * 0.5f : 0.5f + c[1] * 0.5f;
+        float high = farm(b) ? c[1] * 0.9375f : !halved(b) ? c[1] : b == SLAB ? c[1] * 0.5f : 0.5f + c[1] * 0.5f;
         mesh[n++] = (struct Vertex){ ox + (float)(x - x0 + c[0]), (float)y + high, oz + (float)(z - z0 + c[2]), info[ORDER[i]] };
       }
     }
