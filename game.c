@@ -1,5 +1,6 @@
 // 方块挖掘场的 WASM 模块：地形、动态区块、方块读写、天空光与方块光、区块段网格、射线检测
 // 编译：zig cc -target wasm32-freestanding -O3 -mbulk-memory -nostdlib -Wl,--no-entry -Wl,-z,stack-size=16384 -o game.wasm game.c
+#include <wasm_simd128.h>
 typedef unsigned char u8; typedef unsigned int u32;
 #define EXPORT(n) __attribute__((export_name(#n))) n
 // 世界在水平方向没有边界，只有玩家周围的区块在内存里；高度和原版一样是 y = -64 到 319，共 384 格
@@ -129,7 +130,9 @@ int EXPORT(slot_x_ptr)(void) { return (int)slotX; }
 int EXPORT(slot_z_ptr)(void) { return (int)slotZ; }
 int EXPORT(area_ptr)(void) { return (int)area; }
 int EXPORT(slot_limit)(void) { return SLOTS; }
+static void shapes(void);
 void EXPORT(start)(void) {
+  shapes();
   __builtin_memset(fullLight, 15, 4096); __builtin_memset(wall, SOLID, 4096);
   __builtin_memset(table, 255, sizeof table);
   for (int i = 0; i < SECTIONS; i++) { blockPage[i] = glowPage[i] = noLight; skyPage[i] = fullLight; }
@@ -962,6 +965,345 @@ double EXPORT(camera_dist)(double ox, double oy, double oz, double dx, double dy
     }
   }
   return most;
+}
+
+// ---- 碰撞 ----
+// 所有会动的东西（玩家、生物、掉落物、经验球、TNT、粒子）用同一套：把要经过的地方有碰撞的方块收成一张盒子的表，再逐轴求能走多远
+// 外形以 1/16 格为单位；kinds：1 整块，2 外形不满一格，4 流体或火
+static u8 kinds[256], forms[256][6];
+static void shapes(void) {
+  static const u8 RIGHT[4] = { 3, 2, 0, 1 };
+  for (int b = 0; b < 256; b++) {
+    u8 *f = forms[b];
+    f[0] = f[1] = f[2] = 0; f[3] = f[4] = f[5] = 16;
+    int part = halved(b) || farm(b) || chest(b);
+    kinds[b] = solid(b) ? part ? 2 : 1 : fluid(b) || b == FIRE ? 4 : 0;
+    if (b == SLAB) f[4] = 8;
+    if (b == SLAB_TOP) f[1] = 8;
+    if (farm(b)) f[4] = 15;
+    if (chest(b)) {   // 14x14x14，大箱子连着的那一边伸到头
+      int face = (b - CHEST) & 3, type = (b - CHEST) >> 2, side = type == 1 ? RIGHT[face] : type == 2 ? RIGHT[face] ^ 1 : -1;
+      f[0] = f[2] = 1; f[3] = f[5] = 15; f[4] = 14;
+      if (side == 0) f[2] = 0; if (side == 1) f[5] = 16; if (side == 2) f[0] = 0; if (side == 3) f[3] = 16;
+    }
+  }
+}
+// 每段的碰撞位图：每行 16 格一个数。按段的版本号判断过没过期，方块一改就重做；整段是空的一眼就能跳过
+struct Solid { const u8 *page; u32 stamp; int sec; u8 any; unsigned short full[256], part[256], wet[256]; };
+static struct Solid solids[512];
+static const struct Solid *solidOf(int sec) {
+  const u8 *page = blockPage[sec];
+  if (page == noLight) return 0;
+  struct Solid *c = &solids[(u32)sec * 2654435761u >> 23];
+  if (c->page == page && c->sec == sec && c->stamp == pageStamp[0][sec]) return c;
+  c->page = page; c->sec = sec; c->stamp = pageStamp[0][sec];
+  int any = 0;
+  for (int r = 0; r < 256; r++) {
+    int full = 0, part = 0, wet = 0;
+    for (int x = 0; x < 16; x++) { int k = kinds[page[r * 16 + x]]; any |= k; full |= (k & 1) << x; part |= (k >> 1 & 1) << x; wet |= (k >> 2) << x; }
+    c->full[r] = full; c->part[r] = part; c->wet[r] = wet;
+  }
+  c->any = any;
+  return c;
+}
+// 某一格的方块；还没载入的地方当作石头，上下是空的
+static inline int solidAt(int x, int y, int z) {
+  int s = slotOf(x >> 4, z >> 4);
+  if (s < 0) return 2;
+  return (u32)(y - MINY) >= TALL ? 0 : blockPage[s * NY + ((y - MINY) >> 4)][((y - MINY) & 15) << 8 | (z & 15) << 4 | (x & 15)];
+}
+
+#define SIMD __attribute__((target("simd128")))
+enum { BOXES = 1024, JOBS = 1024 };
+static const double GAP = 1e-5;   // 容许这么大的舍入误差，贴着不算碰到
+static double boxLo[3][BOXES + 2] __attribute__((aligned(16))), boxHi[3][BOXES + 2] __attribute__((aligned(16)));
+static int boxes;
+static inline int addBox(double x, double y, double z, const u8 *f) {
+  if (boxes >= BOXES) return 0;
+  int n = boxes++;
+  boxLo[0][n] = x + f[0] / 16.0; boxLo[1][n] = y + f[1] / 16.0; boxLo[2][n] = z + f[2] / 16.0;
+  boxHi[0][n] = x + f[3] / 16.0; boxHi[1][n] = y + f[4] / 16.0; boxHi[2][n] = z + f[5] / 16.0;
+  return 1;
+}
+// 收集一片格子里的碰撞盒，表装不下时返回 0
+static int collect(int x0, int y0, int z0, int x1, int y1, int z1) {
+  static const u8 WHOLE[6] = { 0, 0, 0, 16, 16, 16 };
+  boxes = 0;
+  for (int cz = z0 >> 4; cz <= z1 >> 4; cz++) for (int cx = x0 >> 4; cx <= x1 >> 4; cx++) {
+    int s = slotOf(cx, cz), xa = x0 > cx * 16 ? x0 : cx * 16, xb = x1 < cx * 16 + 15 ? x1 : cx * 16 + 15, za = z0 > cz * 16 ? z0 : cz * 16, zb = z1 < cz * 16 + 15 ? z1 : cz * 16 + 15;
+    if (s < 0) {
+      for (int y = y0; y <= y1; y++) for (int z = za; z <= zb; z++) for (int x = xa; x <= xb; x++) if (!addBox(x, y, z, WHOLE)) return 0;
+      continue;
+    }
+    int mask = (2 << (xb & 15)) - (1 << (xa & 15)), low = y0 < MINY ? MINY : y0, high = y1 >= MINY + TALL ? MINY + TALL - 1 : y1;
+    for (int y = low; y <= high; ) {
+      int k = (y - MINY) >> 4, end = MINY + k * 16 + 15 < high ? MINY + k * 16 + 15 : high;
+      const struct Solid *c = solidOf(s * NY + k);
+      if (c && c->any & 3) for (; y <= end; y++) for (int z = za; z <= zb; z++) {
+        int r = ((y - MINY) & 15) << 4 | (z & 15), full = c->full[r] & mask, part = c->part[r] & mask;
+        for (; full; full &= full - 1) if (!addBox(cx * 16 + __builtin_ctz(full), y, z, WHOLE)) return 0;
+        for (; part; part &= part - 1) { int x = __builtin_ctz(part); if (!addBox(cx * 16 + x, y, z, forms[c->page[r << 4 | x]])) return 0; }
+      }
+      y = end + 1;
+    }
+  }
+  if (boxes & 1) { boxLo[0][boxes] = 1e300; boxHi[0][boxes] = -1e300; boxLo[1][boxes] = boxLo[2][boxes] = boxHi[1][boxes] = boxHi[2][boxes] = 0; }   // 两个一组，凑成偶数
+  return 1;
+}
+static double boxA[3], boxB[3];   // 正在移动的盒子
+static int listed;                // 表里已经有这次要经过的所有盒子
+// 沿一个轴最多能走多远：每次比两个盒子
+SIMD static double along(int a, double d) {
+  int b = (a + 1) % 3, c = (a + 2) % 3;
+  const v128_t gap = wasm_f64x2_splat(-GAP), none = wasm_f64x2_splat(1e300);
+  const v128_t b0 = wasm_f64x2_splat(boxA[b] + GAP), b1 = wasm_f64x2_splat(boxB[b] - GAP), c0 = wasm_f64x2_splat(boxA[c] + GAP), c1 = wasm_f64x2_splat(boxB[c] - GAP), edge = wasm_f64x2_splat(d > 0 ? boxB[a] : boxA[a]);
+  v128_t best = none;
+  for (int i = 0; i < boxes; i += 2) {
+    v128_t hit = wasm_v128_and(wasm_v128_and(wasm_f64x2_gt(wasm_v128_load(&boxHi[b][i]), b0), wasm_f64x2_lt(wasm_v128_load(&boxLo[b][i]), b1)),
+      wasm_v128_and(wasm_f64x2_gt(wasm_v128_load(&boxHi[c][i]), c0), wasm_f64x2_lt(wasm_v128_load(&boxLo[c][i]), c1)));
+    v128_t dist = d > 0 ? wasm_f64x2_sub(wasm_v128_load(&boxLo[a][i]), edge) : wasm_f64x2_sub(edge, wasm_v128_load(&boxHi[a][i]));
+    best = wasm_f64x2_pmin(best, wasm_v128_bitselect(dist, none, wasm_v128_and(hit, wasm_f64x2_ge(dist, gap))));
+  }
+  double p = wasm_f64x2_extract_lane(best, 0), q = wasm_f64x2_extract_lane(best, 1), near = p < q ? p : q;
+  return near < __builtin_fabs(d) ? d > 0 ? near : -near : d;
+}
+static double axis(int a, double d) {
+  if (d == 0) return 0;
+  if (listed) return boxes ? along(a, d) : d;
+  // 一次走得太远：一层一层往前找，碰到就停
+  int lo[3], hi[3], s = d > 0 ? 1 : -1;
+  for (int i = 0; i < 3; i++) { lo[i] = floorInt(boxA[i] + GAP); hi[i] = floorInt(boxB[i] - GAP); }
+  double edge = d > 0 ? boxB[a] : boxA[a];
+  int from = floorInt(edge - s * GAP), to = floorInt(edge + d);
+  for (int i = from; s > 0 ? i <= to : i >= to; i += s) {
+    lo[a] = hi[a] = i;
+    collect(lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
+    double got = boxes ? along(a, d) : d;
+    if (got != d) return got;
+  }
+  return d;
+}
+// 先列好这一片的盒子：盒子本身加上移动 v 扫过的地方
+static void sweep(const double *lo, const double *hi, double x, double y, double z) {
+  double v[3] = { x, y, z }, cells = 1;
+  int a[3], b[3];
+  for (int i = 0; i < 3; i++) {
+    a[i] = floorInt(lo[i] + (v[i] < 0 ? v[i] : 0) - GAP); b[i] = floorInt(hi[i] + (v[i] > 0 ? v[i] : 0) + GAP);
+    cells *= (double)b[i] - a[i] + 1;
+  }
+  listed = cells <= 4096 && collect(a[0], a[1], a[2], b[0], b[1], b[2]);
+}
+// 先竖直，再按水平分量较大的轴优先
+static void run(const double *lo, const double *hi, double x, double y, double z, double *got) {
+  double v[3] = { x, y, z };
+  for (int i = 0; i < 3; i++) { boxA[i] = lo[i]; boxB[i] = hi[i]; }
+  int side = __builtin_fabs(x) < __builtin_fabs(z) ? 2 : 0, order[3] = { 1, side, 2 - side };
+  for (int k = 0; k < 3; k++) { int i = order[k]; double g = axis(i, v[i]); got[i] = g; boxA[i] += g; boxB[i] += g; }
+}
+static inline double flat(const double *g) { return g[0] * g[0] + g[2] * g[2]; }
+// 一次移动（原版 Entity.collide）。被挡住又站着（或正好落地）时，把旁边每个盒子的顶面、底面都当成可能的台阶高度，从低到高试，第一个能走得更远的就用它
+static void collide(const double *lo, const double *hi, const double *v, int ground, double step, double *got) {
+  sweep(lo, hi, v[0], v[1], v[2]);
+  run(lo, hi, v[0], v[1], v[2], got);
+  int landed = v[1] < 0 && got[1] != v[1];
+  if (!(step > 0) || !(ground || landed) || (got[0] == v[0] && got[2] == v[2])) return;
+  double a[3], b[3], fall = landed ? got[1] : 0, heights[32];
+  for (int i = 0; i < 3; i++) { a[i] = lo[i]; b[i] = hi[i]; }
+  a[1] += fall; b[1] += fall;
+  sweep(a, b, v[0], step, v[2]);
+  if (!listed) return;
+  int n = 0;
+  float moved = (float)got[1];
+  for (int i = 0; i < boxes; i++) for (int end = 0; end < 2; end++) {
+    if (boxLo[0][i] > 1e299) continue;
+    float h = (float)((end ? boxHi : boxLo)[1][i] - a[1]);
+    if (h < 0 || h == moved || h > (float)step) continue;
+    int k = n;
+    while (k && heights[k - 1] > h) k--;
+    if (k && heights[k - 1] == h || n == 32) continue;
+    for (int j = n++; j > k; j--) heights[j] = heights[j - 1];
+    heights[k] = h;
+  }
+  for (int k = 0; k < n; k++) {
+    double other[3];
+    run(a, b, v[0], heights[k], v[2], other);
+    if (flat(other) > flat(got)) { got[0] = other[0]; got[1] = other[1] + fall; got[2] = other[2]; return; }
+  }
+}
+// 一批移动。每份 16 个数：0-5 盒子，6-8 想走多远，9 最高能上多高的台阶（0 = 不会上），10 是不是站在地上；11-13 实际走了多远，14 起点卡在方块里（15 = 1 时才看，卡住的不移动）
+static double jobs[JOBS][16];
+int EXPORT(jobs_ptr)(void) { return (int)jobs; }
+int EXPORT(box_blocked)(double x0, double y0, double z0, double x1, double y1, double z1) {
+  int xa = floorInt(x0 + GAP), ya = floorInt(y0 + GAP), za = floorInt(z0 + GAP), xb = floorInt(x1 - GAP), yb = floorInt(y1 - GAP), zb = floorInt(z1 - GAP);
+  for (int cz = za >> 4; cz <= zb >> 4; cz++) for (int cx = xa >> 4; cx <= xb >> 4; cx++) {
+    int s = slotOf(cx, cz), a = xa > cx * 16 ? xa : cx * 16, b = xb < cx * 16 + 15 ? xb : cx * 16 + 15, c = za > cz * 16 ? za : cz * 16, d = zb < cz * 16 + 15 ? zb : cz * 16 + 15;
+    if (s < 0) { if (ya <= yb && a <= b && c <= d) return 1; continue; }
+    int mask = (2 << (b & 15)) - (1 << (a & 15));
+    for (int y = ya < MINY ? MINY : ya; y <= yb && y < MINY + TALL; y++) {
+      const struct Solid *o = solidOf(s * NY + ((y - MINY) >> 4));
+      if (!o || !(o->any & 3)) { y |= 15; continue; }
+      for (int z = c; z <= d; z++) {
+        int r = ((y - MINY) & 15) << 4 | (z & 15), part = o->part[r] & mask;
+        if (o->full[r] & mask) return 1;
+        for (; part; part &= part - 1) {
+          int i = __builtin_ctz(part), x = cx * 16 + i;
+          const u8 *f = forms[o->page[r << 4 | i]];
+          if (x0 + GAP < x + f[3] / 16.0 && x1 - GAP > x + f[0] / 16.0 && y0 + GAP < y + f[4] / 16.0 && y1 - GAP > y + f[1] / 16.0 && z0 + GAP < z + f[5] / 16.0 && z1 - GAP > z + f[2] / 16.0) return 1;
+        }
+      }
+    }
+  }
+  return 0;
+}
+void EXPORT(move_batch)(int n) {
+  for (int i = 0; i < n; i++) {
+    double *j = jobs[i];
+    if (j[15] && (j[14] = box_blocked(j[0] + 1e-7, j[1] + 1e-7, j[2] + 1e-7, j[3] - 1e-7, j[4] - 1e-7, j[5] - 1e-7))) { j[11] = j[12] = j[13] = 0; continue; }
+    collide(j, j + 3, j + 6, j[10] != 0, j[9], j + 11);
+  }
+}
+double EXPORT(slide_axis)(double x0, double y0, double z0, double x1, double y1, double z1, int a, double d) {
+  boxA[0] = x0; boxA[1] = y0; boxA[2] = z0; boxB[0] = x1; boxB[1] = y1; boxB[2] = z1;
+  sweep(boxA, boxB, a == 0 ? d : 0, a == 1 ? d : 0, a == 2 ? d : 0);
+  return axis(a, d);
+}
+// 盒子碰到了哪些：1 水，2 熔岩，4 火
+int EXPORT(box_wet)(double x0, double y0, double z0, double x1, double y1, double z1) {
+  int xa = floorInt(x0), ya = floorInt(y0), za = floorInt(z0), xb = floorInt(x1), yb = floorInt(y1), zb = floorInt(z1), got = 0;
+  for (int cz = za >> 4; cz <= zb >> 4; cz++) for (int cx = xa >> 4; cx <= xb >> 4; cx++) {
+    int s = slotOf(cx, cz), a = xa > cx * 16 ? xa : cx * 16, b = xb < cx * 16 + 15 ? xb : cx * 16 + 15, c = za > cz * 16 ? za : cz * 16, d = zb < cz * 16 + 15 ? zb : cz * 16 + 15;
+    if (s < 0) continue;
+    int mask = (2 << (b & 15)) - (1 << (a & 15));
+    for (int y = ya < MINY ? MINY : ya; y <= yb && y < MINY + TALL; y++) {
+      const struct Solid *o = solidOf(s * NY + ((y - MINY) >> 4));
+      if (!o || !(o->any & 4)) { y |= 15; continue; }
+      for (int z = c; z <= d; z++) {
+        int r = ((y - MINY) & 15) << 4 | (z & 15);
+        for (int w = o->wet[r] & mask; w; w &= w - 1) { int id = o->page[r << 4 | __builtin_ctz(w)]; got |= id == FIRE ? 4 : hot(id) ? 2 : 1; }
+      }
+    }
+  }
+  return got;
+}
+void EXPORT(wet_batch)(int n) { for (int i = 0; i < n; i++) { double *j = jobs[i]; j[14] = box_wet(j[0], j[1], j[2], j[3], j[4], j[5]); } }
+
+// ---- 视线：线段 o + t d（t 从 0 到 1）碰到第一个有碰撞的方块时的 t，没有是 -1 ----
+static double rayForm(const double *o, const double *d, const int *c, const u8 *f) {
+  double a = 0, b = 1;
+  for (int i = 0; i < 3; i++) {
+    double lo = c[i] + f[i] / 16.0, hi = c[i] + f[i + 3] / 16.0;
+    if (__builtin_fabs(d[i]) < 1e-9) { if (o[i] < lo || o[i] > hi) return -1; continue; }
+    double p = (lo - o[i]) / d[i], q = (hi - o[i]) / d[i];
+    if (p > q) { double t = p; p = q; q = t; }
+    if (p > a) a = p;
+    if (q < b) b = q;
+    if (a > b) return -1;
+  }
+  return a;
+}
+double EXPORT(ray_block)(double ox, double oy, double oz, double dx, double dy, double dz) {
+  double o[3] = { ox, oy, oz }, d[3] = { dx, dy, dz }, inv[3], next[3], t = 0;
+  int c[3], s[3];
+  for (int i = 0; i < 3; i++) {
+    int still = __builtin_fabs(d[i]) < 1e-9;
+    c[i] = floorInt(o[i]); s[i] = d[i] > 0 ? 1 : d[i] < 0 ? -1 : 0;
+    inv[i] = still ? 1e9 : 1 / __builtin_fabs(d[i]);
+    next[i] = still ? 1e9 : (d[i] > 0 ? c[i] + 1 - o[i] : o[i] - c[i]) * inv[i];
+  }
+  for (int n = 0; ; n++) {
+    int b = solidAt(c[0], c[1], c[2]), k = kinds[b];
+    if (k == 1) return t;
+    if (k == 2) { double at = rayForm(o, d, c, forms[b]); if (at >= 0) return at; }
+    if (n == 200) return -1;
+    int a = next[0] < next[1] ? next[0] < next[2] ? 0 : 2 : next[1] < next[2] ? 1 : 2;
+    t = next[a];
+    if (t > 1) return -1;
+    c[a] += s[a]; next[a] += inv[a];
+  }
+}
+// 盒子上取 36 个点，有多少和 p 之间没有遮挡（爆炸用）
+double EXPORT(exposure)(double x0, double y0, double z0, double x1, double y1, double z1, double px, double py, double pz) {
+  int n = 0;
+  for (int a = 0; a <= 2; a++) for (int b = 0; b <= 3; b++) for (int c = 0; c <= 2; c++) {
+    double x = x0 + (x1 - x0) * (a / 2.0 * 0.98 + 0.01), y = y0 + (y1 - y0) * (b / 3.0 * 0.98 + 0.01), z = z0 + (z1 - z0) * (c / 2.0 * 0.98 + 0.01);
+    if (ray_block(x, y, z, px - x, py - y, pz - z) < 0) n++;
+  }
+  return n / 36.0;
+}
+
+// ---- 空间哈希：实体按中心所在的 2x2x2 格分到桶里，同一桶的盒子排在一起，一次比两个 ----
+enum { ENTS = 8192, BUCKETS = 4096 };
+static double entBox[ENTS][6], entLo[3][ENTS + 2], entHi[3][ENTS + 2], entHalf[3];
+static int entCell[ENTS][3], entId[ENTS], entHit[ENTS], entCount, entPair[ENTS * 4][2], entRow;
+static int entFirst[BUCKETS + 1];
+int EXPORT(ent_ptr)(void) { return (int)entBox; }
+int EXPORT(ent_hit_ptr)(void) { return (int)entHit; }
+int EXPORT(ent_pair_ptr)(void) { return (int)entPair; }
+int EXPORT(ent_limit)(void) { return ENTS; }
+static inline u32 bucketOf(int x, int y, int z) { return ((u32)x * 73856093u ^ (u32)y * 19349663u ^ (u32)z * 83492791u) * 2654435761u >> 20; }
+void EXPORT(ent_build)(int n) {
+  static int cell[ENTS][3];
+  static unsigned short bucket[ENTS];
+  entCount = n; entRow = 0;
+  __builtin_memset(entFirst, 0, sizeof entFirst);
+  entHalf[0] = entHalf[1] = entHalf[2] = 0;
+  for (int i = 0; i < n; i++) {
+    const double *b = entBox[i];
+    for (int a = 0; a < 3; a++) { double half = (b[a + 3] - b[a]) * 0.5; if (half > entHalf[a]) entHalf[a] = half; cell[i][a] = floorInt((b[a] + b[a + 3]) * 0.25); }
+    entFirst[(bucket[i] = bucketOf(cell[i][0], cell[i][1], cell[i][2])) + 1]++;
+  }
+  for (int i = 0; i < BUCKETS; i++) entFirst[i + 1] += entFirst[i];
+  static int at[BUCKETS];
+  __builtin_memcpy(at, entFirst, sizeof at);
+  for (int i = 0; i < n; i++) {
+    int k = at[bucket[i]]++;
+    entId[k] = i;
+    for (int a = 0; a < 3; a++) { entCell[k][a] = cell[i][a]; entLo[a][k] = entBox[i][a]; entHi[a][k] = entBox[i][a + 3]; }
+  }
+}
+// 一段连着的盒子里和 q 重叠的（贴着不算）记到 entHit。c 不为空时，只要中心在这一格的（别的格子可能碰巧分到同一个桶）
+SIMD static int scan(int from, int to, const double *q, const int *c, int n) {
+  for (int i = from; i < to; i += 2) {
+    v128_t hit = wasm_i64x2_splat(-1);
+    for (int a = 0; a < 3; a++) hit = wasm_v128_and(hit, wasm_v128_and(wasm_f64x2_lt(wasm_v128_load(&entLo[a][i]), wasm_f64x2_splat(q[a + 3])), wasm_f64x2_gt(wasm_v128_load(&entHi[a][i]), wasm_f64x2_splat(q[a]))));
+    int bits = wasm_i64x2_bitmask(hit);
+    for (int k = 0; k < 2; k++) if (bits >> k & 1 && i + k < to) {
+      const int *e = entCell[i + k];
+      if (!c || (e[0] == c[0] && e[1] == c[1] && e[2] == c[2])) entHit[n++] = entId[i + k];
+    }
+  }
+  return n;
+}
+static int query(const double *q) {
+  int a[3], b[3], n = 0;
+  double cells = 1;
+  for (int i = 0; i < 3; i++) { a[i] = floorInt((q[i] - entHalf[i]) * 0.5 - 1e-6); b[i] = floorInt((q[i + 3] + entHalf[i]) * 0.5 + 1e-6); cells *= (double)b[i] - a[i] + 1; }
+  if (cells * 2 > entCount) n = scan(0, entCount, q, 0, 0);
+  else for (int y = a[1]; y <= b[1]; y++) for (int z = a[2]; z <= b[2]; z++) for (int x = a[0]; x <= b[0]; x++) {
+    int k = bucketOf(x, y, z), c[3] = { x, y, z };
+    if (entFirst[k] < entFirst[k + 1]) n = scan(entFirst[k], entFirst[k + 1], q, c, n);
+  }
+  // 按编号从小到大，和一个个找的先后一样
+  if (n < 24) for (int i = 1; i < n; i++) { int v = entHit[i], j = i; while (j && entHit[j - 1] > v) { entHit[j] = entHit[j - 1]; j--; } entHit[j] = v; }
+  else {
+    static u32 bits[ENTS / 32];
+    for (int i = 0; i < n; i++) bits[entHit[i] >> 5] |= 1u << (entHit[i] & 31);
+    n = 0;
+    for (int w = 0; w < ENTS / 32; w++) { for (u32 v = bits[w]; v; v &= v - 1) entHit[n++] = w * 32 + __builtin_ctz(v); bits[w] = 0; }
+  }
+  return n;
+}
+int EXPORT(ent_query)(double x0, double y0, double z0, double x1, double y1, double z1) { double q[6] = { x0, y0, z0, x1, y1, z1 }; return query(q); }
+// 所有重叠的 (i, j)，i < j，按先后排好。放不下时先返回一部分，接着再要；返回 0 就是没有了
+int EXPORT(ent_pairs)(void) {
+  int n = 0;
+  for (; entRow < entCount; entRow++) {
+    int k = query(entBox[entRow]), more = 0;
+    for (int i = 0; i < k; i++) more += entHit[i] > entRow;
+    if (n + more > ENTS * 4) return n;
+    for (int i = 0; i < k; i++) if (entHit[i] > entRow) { entPair[n][0] = entRow; entPair[n++][1] = entHit[i]; }
+  }
+  return n;
 }
 
 // ---- 区块段网格 ----
