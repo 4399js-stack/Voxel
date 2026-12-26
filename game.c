@@ -12,10 +12,10 @@ enum { MINY = -64, TALL = 384, SEC = 16, NY = TALL / SEC, CHUNK = 256 * TALL, SL
 // 51 玻璃（有碰撞，完全透光）；52 海绵、53 湿海绵；
 // 54-69 羊毛；70 蒲公英、71 虞美人、72 红色蘑菇、73 棕色蘑菇（和树苗一样不挡光、没有碰撞，棕色蘑菇发出 1 级光）；74 金块；
 // 100 铁块、101 苔石、102 TNT、103 红砖块、104 书架；105 平滑石头台阶（下半格）、106 上半格、107 两块叠成的整格；
-// 108 黑曜石；110 立着的火把、111-114 墙上的火把（朝北南西东）：没有碰撞、不挡光，发出 14 级光；
+// 108 黑曜石；110 立着的火把、111-114 墙上的火把（朝北南西东）：没有碰撞、不挡光，发出 14 级光；120 火：没有碰撞、发出 15 级光，可以被别的方块顶掉；
 // 80-95 立着的告示牌、96-99 墙上的告示牌（朝北南西东）：没有碰撞、不挡光，流体进不来
 enum { GRASS = 1, BEDROCK = 6, SAPLING = 8, LEAVES = 15, WATER = 16, LAVA = 32, FLUID_END = 48, PLACED_LEAVES = 50, GLASS = 51,
-       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115 };
+       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, FIRE = 120 };
 enum { CLEAN = 0, DIRTY_LIGHT = 1, DIRTY_BLOCK = 2 };   // 段状态：只有光照变了 / 方块变了（要在当帧重建）
 enum { QUEUE = 1 << 18, TOUCHED = 1 << 18, HASH = 1 << 19 };
 
@@ -44,8 +44,8 @@ static inline int plant(int b) { return b == SAPLING || (b >= DANDELION && b <= 
 static inline int sign(int b) { return b >= SIGN && b < SIGN_END; }
 static inline int torch(int b) { return b >= TORCH && b < TORCH_END; }
 static inline int thin(int b) { return plant(b) || sign(b) || torch(b); }
-static inline int emits(int b) { return hot(b) ? 15 : torch(b) ? 14 : b == BROWN_MUSHROOM; }   // 方块自己发的光
-static inline int solid(int b) { return b && !thin(b) && !fluid(b); }          // 有碰撞
+static inline int emits(int b) { return hot(b) || b == FIRE ? 15 : torch(b) ? 14 : b == BROWN_MUSHROOM; }   // 方块自己发的光
+static inline int solid(int b) { return b && !thin(b) && !fluid(b) && b != FIRE; }          // 有碰撞
 static inline int halved(int b) { return b == SLAB || b == SLAB_TOP; }            // 只占半格
 static inline int opaque(int b) { return solid(b) && !leafy(b) && b != GLASS && !halved(b); }                  // 完全挡光
 static inline int dims(int b) { return fluid(b) || leafy(b); }                     // 露天的光穿过时也要减 1
@@ -866,6 +866,7 @@ static int hitThin(int b, const double *o, const double *d, const int *c, double
     if (halved(b)) { box0[a] = a == 1 && b == SLAB_TOP ? 0.5 : 0.0; box1[a] = a == 1 && b == SLAB ? 0.5 : 1.0; }
     if (sign(b)) { box0[a] = a == 1 ? 0.0 : 0.25; box1[a] = a == 1 ? 1.0 : 0.75; }
   }
+  if (b == FIRE) for (int a = 0; a < 3; a++) { box0[a] = 0; box1[a] = a == 1 && solid(block(c[0], c[1] - 1, c[2])) ? 0.0625 : 1; }
   if (torch(b)) {   // 立着的 4x10x4；墙上的 5x10x5，贴着后面那块
     box0[0] = box0[2] = 0.375; box1[0] = box1[2] = 0.625; box0[1] = 0; box1[1] = 0.625;
     if (b > TORCH) {
@@ -913,9 +914,9 @@ void EXPORT(raycast)(double ox, double oy, double oz, double dx, double dy, doub
       return;
     }
     int normal[3];
-    if ((thin(b) || halved(b)) && hitThin(b, o, d, c, reach, normal)) {
+    if ((thin(b) || halved(b) || b == FIRE) && hitThin(b, o, d, c, reach, normal)) {
       state[5] = 1;
-      for (int a = 0; a < 3; a++) { state[6 + a] = (double)c[a]; state[9 + a] = (double)(c[a] + normal[a]); }
+      for (int a = 0; a < 3; a++) { state[6 + a] = (double)c[a]; state[9 + a] = (double)(c[a] + (b == FIRE ? 0 : normal[a])); }   // 点着火放方块时直接顶掉火
       return;
     }
     int k = next[0] < next[1] ? (next[0] < next[2] ? 0 : 2) : (next[1] < next[2] ? 1 : 2);
