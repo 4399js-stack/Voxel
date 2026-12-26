@@ -2465,7 +2465,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const el = document.createElement("button");
     el.className = "slot";
     el.style.setProperty("--i", i);
-    el.onclick = () => select(i);
+    el.onpointerdown = e => { if (!e.button) select(i); };   // 不用 click：别的手指按着摇杆或屏幕时，浏览器不会给这根手指发 click
     $("bar").append(el);
     return el;
   });
@@ -5364,7 +5364,17 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   stickEl.onpointerup = stickEl.onpointercancel = () => { stick = [0, 0]; $("knob").style.transform = ""; };
   $("tJump").onpointerdown = () => { jumpHeld = jumpTap = true; };
   $("tJump").onpointerup = $("tJump").onpointercancel = $("tJump").onpointerleave = () => { jumpHeld = false; };
-  $("tMenu").onclick = () => { if (playing) setPlaying(false); };
+  // 松手时才生效的按键。同样不能只靠 click；松手以后浏览器补发的点击也要拦下，免得点到刚打开的画面上
+  const onTap = (id, run) => {
+    const el = $(id);
+    el.onclick = run;
+    el.addEventListener("touchend", e => {
+      if (e.cancelable) e.preventDefault();
+      const [x, y] = pointAt(e.changedTouches[0]), r = boxOf(el);
+      if (x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height) run();
+    });
+  };
+  onTap("tMenu", () => { if (playing) setPlaying(false); });
   // 潜行和疾跑：点一下保持，再点一下取消；按住超过 0.3 秒的，松开就停。飞行时潜行键是下降，只能按住
   const holdOrKeep = (id, get, set) => {
     let was = false, since = null;
@@ -8579,7 +8589,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
 
   $("chatSend").onclick = () => sendChat();
-  $("tChat").onclick = () => openChat("");
+  onTap("tChat", () => openChat(""));
   let nextFrame = 0, touched = performance.now();
   for (const type of ["keydown", "pointerdown", "pointermove", "mousemove", "wheel", "touchstart"]) addEventListener(type, () => { touched = performance.now(); }, { capture: true, passive: true });
   function frameCap(now) {
