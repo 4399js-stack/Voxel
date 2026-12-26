@@ -40,19 +40,18 @@ canvas#view{width:100%;height:100%;display:block;touch-action:none}
 #msg.drawn{width:1px;height:1px;margin:0;overflow:hidden;opacity:0}
 body.atTitle #axes,body.atTitle #debugL,body.atTitle #debugR,body.atTitle #vignette,body.atTitle #swingBar,body.atTitle #cross,body.atTitle #barView,body.atTitle #bar,body.atTitle #itemName,body.atTitle #statView,body.atTitle:not(.editTouch) #touch{display:none}
 .hidden{display:none!important}
-#touch button,#stick{position:fixed;box-sizing:border-box;display:grid;place-items:center;margin:0;padding:0;border:var(--s) solid #000a;border-radius:0;background:#6f6f6f80;box-shadow:inset var(--s) var(--s) 0 #ffffff70,inset calc(-1*var(--s)) calc(-1*var(--s)) 0 #00000060;touch-action:none;-webkit-tap-highlight-color:transparent;outline:0}
-#touch canvas{display:block;pointer-events:none;image-rendering:pixelated}
-#touch button.press,#touch button.on{border-color:#fff;background:#a9a9a9a0;box-shadow:inset var(--s) var(--s) 0 #00000050,inset calc(-1*var(--s)) calc(-1*var(--s)) 0 #ffffff50}
-#stick{background:#00000059;box-shadow:inset 0 0 0 var(--s) #ffffff30}
-#stick canvas{display:none}
-#knob{width:38%;height:38%;box-sizing:border-box;border:var(--s) solid #000a;background:#8f8f8fc0;box-shadow:inset var(--s) var(--s) 0 #ffffff80,inset calc(-1*var(--s)) calc(-1*var(--s)) 0 #00000060;pointer-events:none}
+#touch button,#stick{position:fixed;box-sizing:border-box;margin:0;padding:0;border:0;border-radius:0;background:#2a324447;touch-action:none;-webkit-tap-highlight-color:transparent;outline:0}
+#touch canvas{display:block;width:100%;height:100%;pointer-events:none;image-rendering:pixelated}
+#touch button.on{background:#ffffff59}
+#touch button.press{background:#ffffff80}
+#stick{background:none}
+#knob{position:absolute;left:30%;top:30%;width:40%;height:40%;pointer-events:none}
 #probe{position:fixed;width:env(safe-area-inset-left,0px);height:env(safe-area-inset-top,0px);visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)}
 .touchBar .slot{top:calc(-7*var(--s));height:calc(28*var(--s))}
 #touch .off{display:none}
-body.editTouch #touch button,body.editTouch #stick{display:grid;cursor:move;border-color:#ffd84a}
+body.editTouch #touch button{display:block}
+body.editTouch #touch button,body.editTouch #stick{cursor:move;outline:2px solid #ffd84a;outline-offset:-2px}
 body.editTouch #touch .picked{background:#ffd84a90}
-body.editTouch #stick canvas{display:block}
-body.editTouch #knob{display:none}
 body.editTouch #menu{pointer-events:none}
 body.editTouch #menu button{pointer-events:auto}
 </style>
@@ -73,7 +72,7 @@ body.editTouch #menu button{pointer-events:auto}
 <input id="search" class="hidden" maxlength="50" autocomplete="off" spellcheck="false" aria-label="搜索方块">
 <div id="probe"></div>
 <div id="touch" class="hidden">
-  <div id="stick"><div id="knob"></div></div>
+  <div id="stick"><div id="knob"><canvas></canvas></div></div>
   <button id="tSneak"></button>
   <button id="tDig"></button>
   <button id="tPlace"></button>
@@ -3301,24 +3300,64 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     touchDraft[touchWay()][id] = { ax, x: x - x0 - ax * w, ay, y: y - y0 - ay * h, k };
   }
   const touchSize = id => touchDraft?.[touchWay()][id]?.k ?? 100;
-  const textWidth0 = text => font ? textWidth(text) - 1 : 1;
+  // 按键图案：自己画的像素图，# 是亮的一格。字太小看不清，所以只有 F3 写字
+  const ARROW_UP = [".......#.......", "......###......", ".....#####.....", "....#######....", "...#########...", "..###########..", ".....#####.....", ".....#####.....", ".....#####.....", "...............", ".#############.", ".#############."];
+  const CHEVRON = ["......##......", ".....####.....", "....######....", "...###..###...", "..###....###..", "..##......##.."];
+  const SIGNS = {
+    tJump: ARROW_UP, tDown: [...ARROW_UP].reverse(), tSprint: [...CHEVRON, ...CHEVRON],
+    tSneak: Array.from({ length: 13 }, (_, y) => Array.from({ length: 13 }, (_, x) => { const d = Math.hypot(x - 6, y - 6); return d < 6.6 && d > 4.4 ? "#" : "."; }).join("")),
+    tDig: [".............##", "............###", "...........###.", "..........###..", ".........###...", "........###....", ".......###.....", ".#....###......", ".##..###.......", "..#####........", "...###.........", "...####........", ".##..##........", "###............", "##............."],
+    tPlace: [".....##.##.....", "..##.##.##.##..", "..##.##.##.##..", "..##.##.##.##..", "..##.##.##.##..", "..##.##.##.##..", "#.###########..", "#############..", ".############..", "..###########..", "...#########...", "....#######...."],
+    tView: ["....#######....", "..###.....###..", ".##...###...##.", "##...#####...##", "##...#####...##", ".##...###...##.", "..###.....###..", "....#######...."],
+    tMenu: ["###...###", "###...###", "###...###", "###...###", "###...###", "###...###", "###...###", "###...###", "###...###"],
+    tInv: ["##...##...##", "##...##...##"] };
+  // 圆形的摇杆底盘和摇杆头：一格一格地画，边上深、左上亮、右下暗
+  function pixelDisc(g, n, cell, fill, light, dark) {
+    const r = n / 2;
+    for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+      const a = x + 0.5 - r, b = y + 0.5 - r, d = Math.hypot(a, b);
+      if (d > r) continue;
+      g.fillStyle = d > r - 1.2 ? "#141a26b0" : d > r - 2.3 ? a + b < 0 ? light : dark : fill;
+      g.fillRect(x * cell, y * cell, cell, cell);
+    }
+  }
+  function drawTouch(id, el, size, dpr) {
+    const c = el.querySelector(":scope > canvas") ?? el.appendChild(document.createElement("canvas")), g = c.getContext("2d"), n = Math.round(size * dpr);
+    if (id === "stick") {
+      const cell = Math.max(1, Math.round(n / 64)), all = Math.floor(n / cell), mid = Math.floor(all / 2), k = $("knob").firstElementChild, small = Math.floor(all * 0.4);
+      c.width = c.height = all * cell; k.width = k.height = small * cell;
+      pixelDisc(g, all, cell, "#2a324460", "#ffffff66", "#ffffff1c");
+      g.fillStyle = "#ffffff80";
+      for (let i = 0; i < 4; i++) for (let j = -i; j <= i; j++) for (const [x, y] of [[mid + j, 6 + i], [mid + j, all - 7 - i], [6 + i, mid + j], [all - 7 - i, mid + j]]) g.fillRect(x * cell, y * cell, cell, cell);
+      return pixelDisc(k.getContext("2d"), small, cell, "#b4b4b4e6", "#e6e6e6f0", "#868686f0");
+    }
+    const cell = Math.max(1, Math.round(n / 26)), box = (color, x, y, w, h) => { g.fillStyle = color; g.fillRect(x, y, w, h); };
+    c.width = c.height = n;
+    for (const [at, color, low] of [[0, "#141a2688", "#141a2688"], [cell, "#ffffff5c", "#00000030"]]) {   // 外面一圈深色，里面一圈左上亮、右下暗
+      const w = n - at * 2;
+      box(color, at, at, w, cell); box(color, at, at + cell, cell, w - cell);
+      box(low, at + cell, n - at - cell, w - cell, cell); box(low, n - at - cell, at + cell, cell, w - cell * 2);
+    }
+    if (id === "tDebug") {
+      const keep = guiPx, x = Math.round((n - (textWidth("F3") - 1) * cell) / 2), y = Math.round((n - 7 * cell) / 2);
+      g.imageSmoothingEnabled = false; g.translate(x, y); g.scale(cell, cell);
+      guiPx = cell; drawText(g, "F3", 0, 0, "#3f3f3f", true); drawText(g, "F3", 0, 0, "#e8e8e8"); guiPx = keep;
+      return;
+    }
+    const rows = SIGNS[id], x0 = Math.round((n - rows[0].length * cell) / 2), y0 = Math.round((n - rows.length * cell) / 2);
+    for (const [off, color] of [[1, "#00000059"], [0, "#e8e8e8"]]) rows.forEach((row, y) => [...row].forEach((v, x) => { if (v === "#" && !(off && rows[y + 1]?.[x + 1] === "#")) box(color, x0 + (x + off) * cell, y0 + (y + off) * cell, cell, cell); }));
+  }
   function layoutTouch() {
     if (!touchMode || !guiPx) return;
     const at = touchDefaults(), dpr = devicePixelRatio || 1;
     $("debugR").style.marginTop = at.tDebug[1] + at.tDebug[2] / 2 + 4 + "px";
     for (const id in TOUCH) {
-      const el = $(id), [x, y, size] = touchBox(id, at), fit = Math.floor(size * dpr * 0.72 / textWidth0(TOUCH[id])), px = Math.max(1, Math.min(Math.round(dpr * 1.5), fit)), look = [px, dpr, font?.id].join();
+      const el = $(id), [x, y, size] = touchBox(id, at), look = [size, dpr, font?.id].join();
       Object.assign(el.style, { left: x - size / 2 + "px", top: y - size / 2 + "px", width: size + "px", height: size + "px" });
       el.classList.toggle("picked", id === touchPicked);
       if (!font || el.dataset.look === look) continue;
       el.dataset.look = look; el.setAttribute("aria-label", TOUCH[id]);
-      const c = el.querySelector("canvas") ?? el.appendChild(document.createElement("canvas")), g = c.getContext("2d");
-      const keep = guiPx;
-      c.width = textWidth0(TOUCH[id]) * px; c.height = 9 * px; c.style.width = c.width / dpr + "px";
-      g.imageSmoothingEnabled = false; g.scale(px, px);
-      guiPx = px;   // 写字时按这个倍数对齐屏幕像素
-      drawText(g, TOUCH[id], 0, 0, "#3f3f3f", true); drawText(g, TOUCH[id], 0, 0, "#ffffff");
-      guiPx = keep;
+      drawTouch(id, el, size, dpr);
     }
   }
   // 编辑时按键只能拖，不会触发动作
