@@ -13,10 +13,10 @@ enum { MINY = -64, TALL = 384, SEC = 16, NY = TALL / SEC, CHUNK = 256 * TALL, SL
 // 54-69 羊毛；70 蒲公英、71 虞美人、72 红色蘑菇、73 棕色蘑菇（和树苗一样不挡光、没有碰撞，棕色蘑菇发出 1 级光）；74 金块；
 // 100 铁块、101 苔石、102 TNT、103 红砖块、104 书架；105 平滑石头台阶（下半格）、106 上半格、107 两块叠成的整格；
 // 108 黑曜石；110 立着的火把、111-114 墙上的火把（朝北南西东）：没有碰撞、不挡光，发出 14 级光；109 钻石矿石、115 钻石块；130-141 箱子（朝北南西东；单个、大箱子左半、右半各四个）：有碰撞、不挡光，网格在 JS 里画；120 火：没有碰撞、发出 15 级光，可以被别的方块顶掉；
-// 142-149 耕地（加上湿度 0-7）：高 15/16，挡光的方式和下半格台阶一样，露天的光穿过时减 1；150-157 小麦（加上生长阶段 0-7）；
+// 142-149 耕地（加上湿度 0-7）：高 15/16，挡光的方式和下半格台阶一样，露天的光穿过时减 1；150-157 小麦（加上生长阶段 0-7）；158-161 熔炉（朝北南西东），162-165 烧着的熔炉，发出 13 级光；
 // 80-95 立着的告示牌、96-99 墙上的告示牌（朝北南西东）：没有碰撞、不挡光，流体进不来
 enum { GRASS = 1, BEDROCK = 6, SAPLING = 8, LEAVES = 15, WATER = 16, LAVA = 32, FLUID_END = 48, PLACED_LEAVES = 50, GLASS = 51,
-       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, FIRE = 120, DIAMOND_ORE = 109, CHEST = 130, CHEST_END = 142, FARM = 142, CROP = 150, CROP_END = 158 };
+       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, FIRE = 120, DIAMOND_ORE = 109, CHEST = 130, CHEST_END = 142, FARM = 142, CROP = 150, CROP_END = 158, LIT_FURNACE = 162, FURNACE_END = 166 };
 enum { CLEAN = 0, DIRTY_LIGHT = 1, DIRTY_BLOCK = 2 };   // 段状态：只有光照变了 / 方块变了（要在当帧重建）
 enum { QUEUE = 1 << 18, TOUCHED = 1 << 18, HASH = 1 << 19 };
 
@@ -48,7 +48,7 @@ static inline int sign(int b) { return b >= SIGN && b < SIGN_END; }
 static inline int torch(int b) { return b >= TORCH && b < TORCH_END; }
 static inline int thin(int b) { return plant(b) || sign(b) || torch(b); }
 static inline int chest(int b) { return b >= CHEST && b < CHEST_END; }
-static inline int emits(int b) { return hot(b) || b == FIRE ? 15 : torch(b) ? 14 : b == BROWN_MUSHROOM; }   // 方块自己发的光
+static inline int emits(int b) { return hot(b) || b == FIRE ? 15 : torch(b) ? 14 : b >= LIT_FURNACE && b < FURNACE_END ? 13 : b == BROWN_MUSHROOM; }   // 方块自己发的光
 static inline int solid(int b) { return b && !thin(b) && !fluid(b) && b != FIRE; }          // 有碰撞
 static inline int halved(int b) { return b == SLAB || b == SLAB_TOP; }            // 只占半格
 static inline int low(int b) { return b == SLAB || farm(b); }                       // 底面是整面，顶面不到顶
@@ -191,7 +191,7 @@ static void spread(int L) {
     int l, i = pop(&l);
     l = lightOf(L, i);
     int from = blockOf(i);
-    if (opaque(from)) continue;
+    if (opaque(from) && !(L == GLOW && emits(from))) continue;   // 烧着的熔炉不透光，但自己会发光
     for (int k = 0; k < 6; k++) {
       int j = neighbor(i, k);
       if (j < 0) continue;
@@ -218,7 +218,7 @@ static void settle(int L) {
 // 某格变了以后，只在受影响的范围内收回并重新传播
 static void updateLight(int L, int p) {
   static u32 refill[QUEUE];
-  int refills = 0, old = lightOf(L, p), shut = opaque(blockOf(p)), now = shut ? 0 : source(L, p);
+  int refills = 0, old = lightOf(L, p), shut = opaque(blockOf(p)), now = shut && L == SKY ? 0 : source(L, p);
   touchedCount = head = tail = 0;
   setLight(L, p, shut && L == SKY ? SOLID : now);
   if (old != SOLID && old > now) push(p, old);
@@ -238,6 +238,7 @@ static void updateLight(int L, int p) {
     push(refill[r], 0);
     if (((tail - head) & (QUEUE - 1)) > QUEUE / 2) spread(L);
   }
+  if (shut && now) push(p, 0);
   if (!shut) {
     push(p, 0);
     for (int k = 0; k < 6; k++) { int j = neighbor(p, k); if (j >= 0 && lightOf(L, j) && lightOf(L, j) != SOLID) push(j, 0); }
@@ -257,10 +258,10 @@ static void spill(int L, int s) {
     if (plain || !openCells[sec]) continue;
     for (int i = sec << 12; i < (sec + 1) << 12; i++) {
       int l = lightOf(L, i), wake = 0;
-      if (opaque(blockOf(i))) continue;
+      if (opaque(blockOf(i)) && !(L == GLOW && emits(blockOf(i)))) continue;
       for (int d = 0; d < 6; d++) {
         int j = neighbor(i, d);
-        if (j < 0 || opaque(blockOf(j))) continue;
+        if (j < 0 || (opaque(blockOf(j)) && !(L == GLOW && emits(blockOf(j))))) continue;
         int n = lightOf(L, j);
         if (n < l - 1) wake = 1;
         else if (j / CHUNK != s && l < n - 1) push(j, n);
@@ -289,7 +290,7 @@ void EXPORT(add_chunk)(int s, int cx, int cz) {
       for (int y = 15; y >= 0; y--) for (int c = 0; c < 256; c++) {
         int i = y * 256 + c, v = b[i], l = roof[c];
         tick += ticks(v);
-        if (opaque(v)) { sky[i] = SOLID; fire[i] = 0; roof[c] = 0; continue; }
+        if (opaque(v)) { sky[i] = SOLID; fire[i] = emits(v); roof[c] = 0; continue; }
         if (v == SLAB_TOP) l = 0;   // 上半格挡住上面来的光
         if (l && (l < 15 || dims(v))) l--;   // 只有露天的 15 向下不衰减
         sky[i] = l; roof[c] = low(v) ? 0 : l; fire[i] = emits(v);
