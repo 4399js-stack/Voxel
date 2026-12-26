@@ -8,6 +8,9 @@
 <style>
 :root{--s:2px;--barX:0px;--barY:0px;--blur:none}
 html,body{margin:0;height:100%;overflow:hidden;background:#17202b;color:#fff;font:14px/1.5 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;user-select:none;-webkit-user-select:none}
+html.turned body{position:fixed;left:0;top:0;transform-origin:0 0}
+html.turned #worldList,html.turned #videoList,html.turned #videoList button{touch-action:none}
+html.turned #videoList input{pointer-events:none}
 canvas#view{width:100%;height:100%;display:block;touch-action:none}
 #vignette{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
 #axes,#debugL,#debugR{position:fixed;pointer-events:none;image-rendering:pixelated}
@@ -2182,7 +2185,9 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     g.fillStyle = "#000000"; g.fillRect(x + 2, y + 13, 13, 2);
     g.fillStyle = `hsl(${left * 120} 100% 50%)`; g.fillRect(x + 2, y + 13, Math.round(13 * left), 1);
   }
+  let hadOff = false;
   function updateBar() {
+    if (hadOff !== !!offhand[0]) { hadOff = !hadOff; layoutTouch(); }   // 副手那一格出现或消失，潜行键要让位置
     invDirty = true;  // 打开物品栏时捡到东西也要立刻显示
     slots.forEach((el, i) => { el.title = inv[i] ? BLOCKS[inv[i].b].name : "空"; });
     if (!gui || !guiPx || !iconFaces) return;
@@ -2334,19 +2339,43 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     updateBar(); drawCross(); layoutMenu(); layoutTouch();
   }
   // 界面缩放：原版“自动”规则，取能放下 320x240 的最大整数倍；触屏竖着拿时尽量占满宽度，但最高的界面（大箱子，222 格高）要放得下
-  // 横屏时画面一直铺到屏幕边上，包括摄像头那一条；按键和文字留在 inset 里面，不会被挡住 [上, 右, 下, 左]，单位是网页像素
+  // 画面一直铺到屏幕边上，包括摄像头那一条；按键和文字留在 inset 里面，不会被挡住 [上, 右, 下, 左]，单位是网页像素
   let maxGui = 1, inset = [0, 0, 0, 0];
+  // 触屏一律横着玩：屏幕竖着时，整个页面顺时针转 90 度。宽高、触点位置都从这里取，转没转别处不用管
+  let turned = false;
+  const viewW = () => turned ? innerHeight : innerWidth, viewH = () => turned ? innerWidth : innerHeight;
+  const pointAt = e => turned ? [e.clientY, innerWidth - e.clientX] : [e.clientX, e.clientY];
+  const boxOf = el => { const r = el.getBoundingClientRect(); return turned ? { x: r.top, y: innerWidth - r.right, width: r.height, height: r.width } : r; };
+  function turnScreen() {
+    turned = touchMode && innerHeight > innerWidth;
+    document.documentElement.classList.toggle("turned", turned);
+    Object.assign(document.body.style, turned ? { width: innerHeight + "px", height: innerWidth + "px", transform: `translateX(${innerWidth}px) rotate(90deg)` } : { width: "", height: "", transform: "" });
+  }
+  // 触屏默认全屏，并把屏幕锁成横向。浏览器要求先点一下屏幕才行；在视频设置里关掉全屏以后就不再自动进入
+  const FULL_KEY = "voxel-dig-full";
+  let wantFull = true;
+  try { wantFull = localStorage.getItem(FULL_KEY) !== "0"; } catch {}
+  async function goFull() {
+    if (!touchMode || !wantFull) return;
+    try {
+      if (!document.fullscreenElement) await document.documentElement.requestFullscreen({ navigationUI: "hide" });
+      await window.screen.orientation.lock("landscape");
+    } catch {}   // 不支持的浏览器（比如 iPhone）就靠上面的旋转
+  }
+  addEventListener("click", goFull, { capture: true, once: true });
   const wideScreen = matchMedia("(orientation: landscape)"), viewMeta = document.querySelector("meta[name=viewport]"), viewText = viewMeta.content;
-  const fitScreen = () => { viewMeta.content = viewText + (wideScreen.matches ? ", viewport-fit=cover" : ""); };
+  const fitScreen = () => { const now = viewText + (touchMode || wideScreen.matches ? ", viewport-fit=cover" : ""); if (viewMeta.content !== now) viewMeta.content = now; };
   wideScreen.addEventListener("change", fitScreen); fitScreen();
   new ResizeObserver(() => layoutGui()).observe($("probe"), { box: "border-box" });   // 摄像头换边、系统条出现或收起（宽高里多算一份左和上，换边时大小也会变）
   function layoutGui() {
+    turnScreen(); fitScreen();
     const edges = getComputedStyle($("probe"));
     inset = ["Top", "Right", "Bottom", "Left"].map(k => parseFloat(edges["padding" + k]) || 0);
+    if (turned) inset = [inset[1], inset[2], inset[3], inset[0]];
     $("debugL").style.marginLeft = inset[3] + "px"; $("debugR").style.marginLeft = -inset[1] + "px";
     $("debugL").style.marginTop = $("debugR").style.marginTop = inset[0] + "px";   // 有触屏按键时，右边那一列在 layoutTouch 里再往下让
     $("bar").classList.toggle("touchBar", touchMode);
-    const dpr = devicePixelRatio || 1, w = Math.floor(innerWidth * dpr + 0.01), h = Math.floor(innerHeight * dpr + 0.01);
+    const dpr = devicePixelRatio || 1, w = Math.floor(viewW() * dpr + 0.01), h = Math.floor(viewH() * dpr + 0.01);
     maxGui = Math.max(1, Math.floor(touchMode ? Math.min(w / 206, h / 222) : Math.min(w / 320, h / 240)));
     const px = video.gui ? Math.min(video.gui, maxGui) : maxGui;
     const root = document.documentElement.style;
@@ -3270,15 +3299,16 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       if (c && [0, 0.5, 1].includes(c.ax) && [0, 0.5, 1].includes(c.ay) && [c.x, c.y, c.k].every(Number.isFinite)) touchSaved[way][id] = { ax: c.ax, x: c.x, ay: c.ay, y: c.y, k: clampTo(c.k, 50, 200) };
     }
   } catch {}
-  const touchWay = () => innerWidth >= innerHeight ? "wide" : "tall";
+  const touchWay = () => viewW() >= viewH() ? "wide" : "tall";
   // 默认布局 [中心 x, 中心 y, 边长]，单位是网页像素：左下摇杆和潜行，右下两列动作键，右上一排小键，背包挨着快捷栏
   function touchDefaults() {
-    const [t, r, b, l] = inset, w = innerWidth, h = innerHeight - b, s = guiPx / (devicePixelRatio || 1), u = clampTo(Math.round(Math.min((w - l - r) / 7, (h - t) / 6)), 36, 54), gap = Math.max(4, Math.round(u * 0.07));
+    const [t, r, b, l] = inset, w = viewW(), h = viewH() - b, s = guiPx / (devicePixelRatio || 1), u = clampTo(Math.round(Math.min((w - l - r) / 7, (h - t) / 6)), 36, 54), gap = Math.max(4, Math.round(u * 0.07));
     const big = Math.round(u * 2.4), small = Math.round(u * 0.72), edge = 12, step = u + gap, bag = Math.max(32, 22 * s), bagX = w / 2 + (91 + (video.attack === 2 ? 26 : 8)) * s + bag / 2, beside = bagX + bag / 2 <= w - r - 2;
-    // 哪一边和快捷栏左右挤在一起，就把那一边抬到生命值上面
-    const lift = tight => h - (tight ? 44 * s + 8 : edge), lowL = lift(l + edge + big + gap + u > w / 2 - 120 * s), lowR = lift(w - r - edge - u - step < (beside ? bagX + bag / 2 : w / 2 + 91 * s) + 4);
+    // 哪一边和快捷栏左右挤在一起，就把那一边抬到生命值上面；副手有东西、只碰到副手那一格时，只抬潜行键
+    const lift = tight => h - (tight ? 44 * s + 8 : edge), stickEnd = l + edge + big, sneakEnd = stickEnd + gap + u, hold = w / 2 - (offhand[0] ? 121 : 92) * s,
+      lowL = lift(stickEnd > hold || sneakEnd > w / 2 - 92 * s), lowSneak = sneakEnd > hold ? Math.min(lowL, h - 24 * s - 6) : lowL, lowR = lift(w - r - edge - u - step < (beside ? bagX + bag / 2 : w / 2 + 91 * s) + 4);
     const right = w - r - edge - u / 2, bottom = lowR - u / 2, at = {
-      stick: [l + edge + big / 2, lowL - big / 2, big], tSneak: [l + edge + big + gap + u / 2, lowL - u / 2, u],
+      stick: [l + edge + big / 2, lowL - big / 2, big], tSneak: [sneakEnd - u / 2, lowSneak - u / 2, u],
       tDown: [right, bottom, u], tSprint: [right - step, bottom, u], tJump: [right, bottom - step, u], tPlace: [right, bottom - step * 2, u], tDig: [right - step, bottom - step * 2, u] };
     if (beside) at.tInv = [bagX, h - bag / 2, bag];
     ["tMenu", "tView", "tDebug", ...(beside ? [] : ["tInv"])].forEach((id, i) => { at[id] = [w - r - 6 - small / 2 - i * (small + gap), t + 6 + small / 2, small]; });
@@ -3290,7 +3320,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     return [...inside(c ? x0 + c.ax * w + c.x : at[id][0], c ? y0 + c.ay * h + c.y : at[id][1], size), size];
   }
   // 按键能放的范围 [左, 上, 宽, 高]
-  const safeArea = () => [inset[3], inset[0], innerWidth - inset[1] - inset[3], innerHeight - inset[0] - inset[2]];
+  const safeArea = () => [inset[3], inset[0], viewW() - inset[1] - inset[3], viewH() - inset[0] - inset[2]];
   function inside(x, y, size) {
     const [x0, y0, w, h] = safeArea(), half = size / 2;
     return [clampTo(x, x0 + half, Math.max(x0 + half, x0 + w - half)), clampTo(y, y0 + half, Math.max(y0 + half, y0 + h - half))];
@@ -3367,13 +3397,13 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (screen !== "controls" || playing || !(id in TOUCH)) return;
     e.stopPropagation(); e.preventDefault();
     const [x, y] = touchBox(id);
-    touchDrag = { pointer: e.pointerId, id, x, y, fromX: e.clientX, fromY: e.clientY, moved: false };
+    touchDrag = { pointer: e.pointerId, id, x, y, from: pointAt(e), moved: false };
     touchPicked = id; e.target.setPointerCapture(e.pointerId); layoutMenu(); layoutTouch();
   }, true);
   $("touch").addEventListener("pointermove", e => {
     if (!touchDrag || e.pointerId !== touchDrag.pointer) return;
     e.stopPropagation();
-    const dx = e.clientX - touchDrag.fromX, dy = e.clientY - touchDrag.fromY;
+    const [px, py] = pointAt(e), dx = px - touchDrag.from[0], dy = py - touchDrag.from[1];
     if (!touchDrag.moved && Math.hypot(dx, dy) < 4) return;   // 手指轻微抖动只算点选
     touchDrag.moved = true;
     const { id } = touchDrag;
@@ -3448,7 +3478,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       buttons: [["video", "视频设置...", x, 40, 98], ["pack", "载入材质包...", x + 102, 40, 98], ...(atTitle ? [] : [["level", `难度：${LEVELS[difficulty]}`, x, 64, packSize ? 76 : 178], ["lock", "锁定世界难度", x + (packSize ? 78 : 180), 64, 20]]), ...(packSize ? [["unpack", "恢复默认材质", atTitle ? x : x + 102, 64, atTitle ? 200 : 98]] : []), ...(touchMode ? [["controls", "控件布局...", x, 88, 200]] : []), ["done", "完成", x, gh - 27, 200]] };
     if (screen === "controls") {
       // 放在正上方；屏幕窄、会压到右上角那排按键时往下挪
-      const w = Math.min(98, Math.floor((gw - 16) / 3)), left = Math.floor((gw - w * 3 - 8) / 2), k = guiPx / (devicePixelRatio || 1), row = touchDefaults(), last = row.tInv[1] < innerHeight / 2 ? row.tInv : row.tDebug;
+      const w = Math.min(98, Math.floor((gw - 16) / 3)), left = Math.floor((gw - w * 3 - 8) / 2), k = guiPx / (devicePixelRatio || 1), row = touchDefaults(), last = row.tInv[1] < viewH() / 2 ? row.tInv : row.tDebug;
       const y = (left + w * 3 + 14) * k > last[0] - last[2] / 2 ? Math.ceil((last[1] + last[2] / 2) / k) + 6 : 5, c = Math.floor(gw / 2);
       return { text: [["拖动按键换位置；点一个按键，用 - + 改大小", y + 26]], buttons: [["layoutReset", "重置布局", left, y, w], ["layoutCancel", "取消", left + w + 4, y, w], ["layoutSave", "保存布局", left + w * 2 + 8, y, w],
         ["sizeDown", "-", c - 90, y + 47, 28], ["sizeNow", touchPicked ? `${TOUCH[touchPicked]}：${touchSize(touchPicked)}%` : "没有选中按键", c - 58, y + 47, 116], ["sizeUp", "+", c + 62, y + 47, 28]] };
@@ -3570,7 +3600,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     for (const type of ["focus", "input", "keyup", "select"]) el.addEventListener(type, redraw);
     el.addEventListener("keydown", () => setTimeout(redraw)); el.addEventListener("blur", layoutMenu);
     const place = e => {   // 点在第几个字前面
-      const gx = (e.clientX - el.getBoundingClientRect().left) * (devicePixelRatio || 1) / guiPx - 4;
+      const gx = (pointAt(e)[0] - boxOf(el).x) * (devicePixelRatio || 1) / guiPx - 4;
       let i = fieldStart[el.id] ?? 0, w = 0;
       for (const ch of el.value.slice(i)) { const c = charWidth(ch); if (w + c / 2 > gx) break; w += c; i += ch.length; }
       return i;
@@ -3659,7 +3689,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   const listX = () => { const w = Math.min(270, guiPos.w - 20); return [Math.floor((guiPos.w - w) / 2), w]; };
   const toGui = v => v * (devicePixelRatio || 1) / guiPx;
-  const overIcon = e => { const x = toGui(e.clientX) - listX()[0] - 2; return x >= 0 && x < 32; };
+  const overIcon = e => { const x = toGui(pointAt(e)[0]) - listX()[0] - 2; return x >= 0 && x < 32; };
   // 滑块：[左边, 高, 位置]，内容没超出时没有
   const listBar = gh => barOf(listEl, listEl.children.length * ROW + 8, 49, gh - 60, listX()[0] + listX()[1] + 8);
   function barOf(el, all, from, to, x) {
@@ -3677,14 +3707,53 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     el.addEventListener("scroll", () => layoutMenu());
     el.addEventListener("wheel", e => { e.preventDefault(); el.scrollTop += Math.sign(e.deltaY) * row / 2 * guiPx / (devicePixelRatio || 1); }, { passive: false });
     el.addEventListener("mousedown", e => {
-      const b = bar(guiPos.foot), x = toGui(e.clientX);
+      const b = bar(guiPos.foot), x = toGui(pointAt(e)[0]);
       if (e.button || !b || x < b.x || x >= b.x + 6) return;
       e.preventDefault();
-      let y = toGui(e.clientY);
-      const move = e => { const now = toGui(e.clientY); el.scrollTop += (now - y) * b.step * guiPx / (devicePixelRatio || 1); y = now; };
+      let y = toGui(pointAt(e)[1]);
+      const move = e => { const now = toGui(pointAt(e)[1]); el.scrollTop += (now - y) * b.step * guiPx / (devicePixelRatio || 1); y = now; };
       addEventListener("mousemove", move); addEventListener("mouseup", () => removeEventListener("mousemove", move), { once: true });
     });
   }
+  // 页面转了 90 度以后，浏览器自带的滑动滚动和滑块认不清方向，自己来：先看手指往哪边走，竖着是滚动，横着是拖滑块
+  function swipes(el) {
+    let touch = null, glide = 0, moved = false;
+    const slideTo = (bar, x) => {
+      const r = boxOf(bar), thumb = 8 * guiPx / (devicePixelRatio || 1), part = clampTo((x - r.x - thumb / 2) / (r.width - thumb), 0, 1);
+      bar.value = +bar.min + part * (bar.max - bar.min); return bar.value;
+    };
+    el.addEventListener("pointerdown", e => {
+      if (!turned || e.pointerType !== "touch" || touch) return;
+      const at = pointAt(e), bar = [...el.querySelectorAll("input")].find(i => { const r = boxOf(i); return !i.disabled && at[0] >= r.x && at[0] < r.x + r.width && at[1] >= r.y && at[1] < r.y + r.height; });
+      cancelAnimationFrame(glide); moved = false;
+      touch = { id: e.pointerId, from: at, top: el.scrollTop, y: at[1], time: performance.now(), speed: 0, bar, way: "" };
+    });
+    addEventListener("pointermove", e => {
+      if (e.pointerId !== touch?.id) return;
+      const at = pointAt(e), dx = at[0] - touch.from[0], dy = at[1] - touch.from[1], now = performance.now();
+      if (!touch.way && Math.hypot(dx, dy) > 8) { touch.way = touch.bar && Math.abs(dx) > Math.abs(dy) ? "slide" : "scroll"; moved = true; }
+      if (touch.way === "slide") { slideTo(touch.bar, at[0]); touch.bar.dispatchEvent(new Event("input")); }
+      if (touch.way !== "scroll") return;
+      el.scrollTop = touch.top - dy;
+      touch.speed = (touch.y - at[1]) / Math.max(1, now - touch.time); touch.y = at[1]; touch.time = now;
+    });
+    for (const type of ["pointerup", "pointercancel"]) addEventListener(type, e => {
+      if (e.pointerId !== touch?.id) return;
+      const { bar, way } = touch;
+      let { speed, time: last } = touch;
+      touch = null;
+      if (bar && way !== "scroll" && type === "pointerup") { slideTo(bar, pointAt(e)[0]); bar.dispatchEvent(new Event("input")); slideTo(bar, pointAt(e)[0]); bar.dispatchEvent(new Event("change")); }
+      if (way !== "scroll" || performance.now() - last > 80) return;
+      const step = () => {   // 松手后再滑一段，慢慢停下
+        const now = performance.now(), dt = Math.min(50, now - last);
+        last = now; el.scrollTop += speed * dt; speed *= 0.996 ** dt;
+        if (Math.abs(speed) > 0.02) glide = requestAnimationFrame(step);
+      };
+      if (type === "pointerup") glide = requestAnimationFrame(step);
+    });
+    el.addEventListener("click", e => { if (moved) { moved = false; e.stopPropagation(); e.preventDefault(); } }, true);   // 滑动时手指底下的按钮不算点到
+  }
+  swipes(listEl);
   scrolls(listEl, ROW, gh => listBar(gh));
   listEl.addEventListener("pointermove", e => {
     if (e.pointerType === "touch") return;
@@ -3765,7 +3834,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   videoEl.append(videoBox);
   const videoValue = key => key === "full" ? +!!document.fullscreenElement : video[key];
   function setVideo(key, value) {
-    if (key === "full") { (value ? document.documentElement.requestFullscreen() : document.exitFullscreen())?.catch?.(() => {}); return; }
+    if (key === "full") { wantFull = !!value; try { localStorage.setItem(FULL_KEY, +wantFull); } catch {} if (touchMode && value) return goFull(); (value ? document.documentElement.requestFullscreen() : document.exitFullscreen())?.catch?.(() => {}); return; }
     if (video[key] === value) return;
     video[key] = value;
     if (key === "preset") { if (value < 3) for (const k in PRESETS) video[k] = PRESETS[k][value]; } else if (key in PRESETS || key === "smooth") video.preset = 3;
@@ -3796,6 +3865,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   document.addEventListener("fullscreenchange", layoutMenu);
   const videoWide = () => { const w = Math.min(310, guiPos.w - 20); return [Math.floor((guiPos.w - w) / 2), w]; };
   const videoBar = gh => barOf(videoEl, videoTall, 33, gh - 33, videoWide()[0] + videoWide()[1] + 8);
+  swipes(videoEl);
   scrolls(videoEl, 25, videoBar);
   function drawVideo(g, gw, gh) {
     const bottom = gh - 33, k = guiPx / (devicePixelRatio || 1), [left, width] = videoWide(), pair = width >= 290, half = pair ? Math.floor((width - 10) / 2) : width;
@@ -3844,7 +3914,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const { w: gw, h: full, foot: gh } = guiPos, dpr = devicePixelRatio || 1, page = menuPage(gw, gh), root = document.documentElement.style;
     // 除标题画面外，背景先模糊再盖一层半透明贴图。原版是两轮方框模糊（半径 5），约等于 3.7 像素的高斯模糊
     root.setProperty("--blur", bare ? "none" : video.blur ? `blur(${3.7 * video.blur / 5 / dpr}px)` : "none");
-    const g = placeCanvas($("menuView"), 0, 0, Math.ceil(innerWidth * dpr), Math.ceil(innerHeight * dpr));
+    const g = placeCanvas($("menuView"), 0, 0, Math.ceil(viewW() * dpr), Math.ceil(viewH() * dpr));
     if (screen === "title") {
       g.drawImage(gui.panoOver, 0, 0, gw, full);
       // 两张贴图保留透明边距，窄屏同比缩放。
@@ -3943,7 +4013,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     else if (screen === "confirm" || screen === "edit") openScreen("world");
     else if (screen === "create") openWorlds();
     else if (screen === "world") openScreen("title");
-    else if (screen === "pause" && performance.now() - pausedAt > 300) { setPlaying(true); if (!touchMode) lock(); }
+    else if (screen === "pause" && performance.now() - pausedAt > 300) { goFull(); setPlaying(true); if (!touchMode) lock(); }
   }
   $("options").onclick = () => { optionsFrom = screen; say(""); openScreen("options"); };
   $("video").onclick = () => { say(""); openScreen("video"); };
@@ -3980,7 +4050,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     try { await canvas.requestPointerLock({ unadjustedMovement: true }); }
     catch { try { await canvas.requestPointerLock(); } catch {} }
   }
-  const enter = () => { setPlaying(true); if (!touchMode) lock(); };
+  const enter = () => { goFull(); setPlaying(true); if (!touchMode) lock(); };
   let busy = false;   // 正在换世界，不接受第二次点击
   async function whileBusy(run, failed) {
     if (busy) return;
@@ -4182,15 +4252,16 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (e.pointerType !== "touch") {
       if (document.pointerLockElement) return;
     }
-    drag = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    const [x, y] = pointAt(e);
+    drag = { id: e.pointerId, x, y };
     canvas.setPointerCapture(e.pointerId);
   });
   addEventListener("pointermove", e => {
     if (!playing) return;
     if (document.pointerLockElement) return look(e.movementX, e.movementY, 0.15 * DEG);  // 原版默认灵敏度 50%：每像素 0.15 度
     if (!drag || e.pointerId !== drag.id) return;
-    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-    drag.x = e.clientX; drag.y = e.clientY;
+    const [x, y] = pointAt(e), dx = x - drag.x, dy = y - drag.y;
+    drag.x = x; drag.y = y;
     look(dx, dy, 0.005);
   });
   // 用 mouse 事件：按住一个键时再按另一个键，pointerdown 不会触发
@@ -4273,7 +4344,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const useGrid = () => grid.forEach((s, i) => { if (s && --s.n <= 0) grid[i] = null; });
   const lists = () => opened?.table ? [grid, store, inv] : opened ? [...opened.boxes, store, inv] : own ? [grid, store, inv, offhand] : tab === STORAGE ? [store, inv, offhand] : [inv];
   const EMPTY = ["noHelmet", "noChestplate", "noLeggings", "noBoots"];   // 空盔甲格里的图案
-  const panel = () => [Math.floor((Math.ceil(innerWidth * (devicePixelRatio || 1) / guiPx - 0.01) - PW) / 2), Math.floor((Math.ceil(innerHeight * (devicePixelRatio || 1) / guiPx - 0.01) - PH) / 2)];
+  const panel = () => [Math.floor((Math.ceil(viewW() * (devicePixelRatio || 1) / guiPx - 0.01) - PW) / 2), Math.floor((Math.ceil(viewH() * (devicePixelRatio || 1) / guiPx - 0.01) - PH) / 2)];
   const tabX = t => t.column === 6 ? PW - 26 : t.column * 27;
   const items = () => {
     const all = TABS[tab].items, q = query.trim().toLowerCase();
@@ -4560,7 +4631,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       }
     }
   }
-  const invMouse = e => { const k = (devicePixelRatio || 1) / guiPx; mouse = [e.clientX * k, e.clientY * k]; invDirty = true; };
+  const invMouse = e => { const k = (devicePixelRatio || 1) / guiPx; mouse = pointAt(e).map(v => v * k); invDirty = true; };
   const invEl = $("inv");
   let swipe = null;
   invEl.addEventListener("contextmenu", e => e.preventDefault());
@@ -4649,7 +4720,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   function drawInv() {
     invDirty = false;
     const dpr = devicePixelRatio || 1;
-    const g = placeCanvas(invEl, 0, 0, Math.ceil(innerWidth * dpr), Math.ceil(innerHeight * dpr));
+    const g = placeCanvas(invEl, 0, 0, Math.ceil(viewW() * dpr), Math.ceil(viewH() * dpr));
     const W2 = invEl.width / guiPx, H2 = invEl.height / guiPx, [x, y] = panel();
     placeSearch();
     const dark = g.createLinearGradient(0, 0, 0, H2);
@@ -4758,7 +4829,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       g.font = '8px system-ui,"PingFang SC","Microsoft YaHei",sans-serif';
       const w = Math.ceil(Math.max(...lines.map(l => g.measureText(l[0]).width))), h = lines.length === 1 ? 8 : lines.length * 10;
       let tx = Math.floor(mouse[0]) + 12, ty = Math.floor(mouse[1]) - 12;
-      const right = Math.ceil(innerWidth * dpr / guiPx - 0.01), bottom = Math.ceil(innerHeight * dpr / guiPx - 0.01);
+      const right = Math.ceil(viewW() * dpr / guiPx - 0.01), bottom = Math.ceil(viewH() * dpr / guiPx - 0.01);
       if (tx + w > right) tx = Math.max(4, tx - 24 - w);
       if (ty + h + 3 > bottom) ty = bottom - h - 3;
       // 九宫格拉伸：背景边框 9，外框 10
@@ -4783,8 +4854,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   layoutGui();
   const stickEl = $("stick");
   const moveStick = e => {
-    const r = stickEl.getBoundingClientRect();
-    const x = (e.clientX - r.x) / r.width * 2 - 1, y = (e.clientY - r.y) / r.height * 2 - 1;
+    const r = boxOf(stickEl), [px, py] = pointAt(e);
+    const x = (px - r.x) / r.width * 2 - 1, y = (py - r.y) / r.height * 2 - 1;
     const len = Math.max(1, Math.hypot(x, y));
     stick = [x / len, -y / len];
     $("knob").style.transform = `translate(${stick[0] * 80}%,${-stick[1] * 80}%)`;
