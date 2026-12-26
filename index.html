@@ -6536,6 +6536,23 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     m.limb += (Math.min(1, moved * 4) - m.limb) * 0.4; m.phase += m.limb;
     if (!m.path && m.strafe < 0 && Math.abs(wrap(m.head - m.yaw)) > 50 * DEG) m.yaw = turnTo(m.yaw, m.head, 10 * DEG);
   }
+  // 生物死后掉的东西（原版战利品表里，这里已经有的物品）。最近 5 秒内被玩家打过的，才可能掉铁锭和弓
+  function mobLoot(m) {
+    const drop = (b, n, d) => {
+      if (!n) return;
+      spawnDrop(b, [m.p[0], m.p[1] + 0.125, m.p[2]], [Math.random() * 0.2 - 0.1, 0.2, Math.random() * 0.2 - 0.1], 10);
+      const o = drops.at(-1); o.n = n; if (d) o.d = d;
+    };
+    if (m.kind === "pig") drop(m.fire > 0 ? 266 : 265, 1 + rnd(3));   // 身上着火时直接是熟的
+    if (m.kind === "sheep") drop(54 + WOOL.findIndex(([key]) => key === (m.color ?? "white")), 1);
+    if (m.kind === "creeper") drop(245, rnd(3));
+    if (m.kind === "spider") drop(246, rnd(3));
+    if (m.kind === "zombie" && m.byPlayer && Math.random() < 0.025 / 3) drop(240, 1);
+    if (m.kind === "skeleton") {
+      drop(ARROW, rnd(3));
+      if (m.byPlayer && Math.random() < 0.085) { const life = ITEMS[BOW].life; drop(BOW, 1, Math.min(life - 1, life - rnd(1 + rnd(life - 3)))); }   // 手里的弓，剩多少耐久是随机的
+    }
+  }
   function hurtMob(m, n, from, byPlayer = false, power = 0.4) {
     if (m.dying || m.gone) return false;
     const armor = from ? MOBS[m.kind].armor ?? 0 : 0;
@@ -6547,7 +6564,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (byPlayer && m.kind === "spider") { m.angry = true; m.chase = 60; }
     if (from && hit === n) knock(m.v, power, from[0] - m.p[0], from[2] - m.p[2], m.ground);
     if (!MOBS[m.kind].range) { m.panic = 100; m.path = null; }
-    if (m.hp <= 0) { m.dying = 1; m.path = null; if (m.byPlayer) dropXp([m.p[0], m.p[1] + 0.3, m.p[2]], MOBS[m.kind].xp()); }
+    if (m.hp <= 0) { m.dying = 1; m.path = null; mobLoot(m); if (m.byPlayer) dropXp([m.p[0], m.p[1] + 0.3, m.p[2]], MOBS[m.kind].xp()); }
     return true;
   }
   // 准星指着的生物：生存 3 格、创造 5 格内，而且比方块近
