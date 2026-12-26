@@ -23,7 +23,11 @@ enum { QUEUE = 1 << 18, TOUCHED = 1 << 18, HASH = 1 << 19 };
 extern u8 __heap_base;
 typedef u8 Page[4096];
 static Page noLight, fullLight, wall;       // 固定的页：全 0（空气、没有光）、全 15（露天）、全 255（实心）
-static u8 *blockPage[SECTIONS], *skyPage[SECTIONS], *glowPage[SECTIONS];
+static u8 *pageTable[3][SECTIONS];            // 方块、天空光、方块光
+#define blockPage pageTable[0]
+#define skyPage pageTable[1]
+#define glowPage pageTable[2]
+static u32 pageStamp[3][SECTIONS], stampNow;   // 每页内容的版本号，内容一变就换一个从没用过的；0 = 指着固定的页
 static unsigned short openCells[SECTIONS], ticky[SECTIONS], loose[SECTIONS];   // 每段里不是完全挡光的、会随机刻的、网格在 JS 里生成的方块各有几个
 static u8 *spare;                           // 空闲页连成一串，每页开头存下一页
 static int spareCount;
@@ -84,6 +88,7 @@ static inline void put(u8 **pages, int i, u8 v) {
   u8 **p = &pages[i >> 12];
   if (fixed(*p)) { u8 *own = newPage(*p); if (!own) return; *p = own; }
   (*p)[i & 4095] = v;
+  (&pageStamp[0][0])[p - &pageTable[0][0]] = ++stampNow;   // 三张表连在一起，编号也是连着的
 }
 // 一段的内容收进页里：和固定的页完全相同就共用
 static u8 *keep(const u8 *from) {
@@ -96,6 +101,8 @@ static u8 *keep(const u8 *from) {
   u8 *p = newPage(from);
   return p ? p : noLight;
 }
+static void stamp(int L, int sec) { pageStamp[L][sec] = fixed(pageTable[L][sec]) ? 0 : ++stampNow; }
+int EXPORT(stamp_ptr)(void) { return (int)pageStamp; }
 int EXPORT(spare_pages)(void) { return spareCount; }
 // 再要 n 页内存；要不到返回 0
 int EXPORT(more_pages)(int n) {
@@ -301,6 +308,7 @@ void EXPORT(add_chunk)(int s, int cx, int cz) {
     }
     __builtin_memset(sight[sec], open ? 63 : 0, 6);
     openCells[sec] = open; ticky[sec] = tick; loose[sec] = js;
+    for (int L = 0; L < 3; L++) stamp(L, sec);
   }
   dirtyChunk[s] = 1;
   lit = 1;
@@ -314,6 +322,7 @@ void EXPORT(drop_chunk)(int s) {
   for (int i = s * NY; i < (s + 1) * NY; i++) {
     freePage(blockPage[i]); freePage(skyPage[i]); freePage(glowPage[i]);
     blockPage[i] = glowPage[i] = noLight; skyPage[i] = fullLight;
+    for (int L = 0; L < 3; L++) stamp(L, i);
     dirty[i] = CLEAN;
   }
   dirtyChunk[s] = 0;
