@@ -3703,7 +3703,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const touchWay = () => viewW() >= viewH() ? "wide" : "tall";
   // 默认布局 [中心 x, 中心 y, 边长]，单位是网页像素：左下摇杆和潜行，右下两列动作键，右上一排小键，背包挨着快捷栏
   function touchDefaults() {
-    const [t, r, b, l] = inset, w = viewW(), h = viewH() - b, s = guiPx / (devicePixelRatio || 1), u = clampTo(Math.round(Math.min((w - l - r) / 7, (h - t) / 6)), 36, 54), gap = Math.max(4, Math.round(u * 0.07));
+    // 两边离屏幕边一样远：只有一边有摄像头时，另一边也让出同样宽
+    const [t, right0, b, left0] = inset, l = Math.max(left0, right0), r = l, w = viewW(), h = viewH() - b, s = guiPx / (devicePixelRatio || 1), u = clampTo(Math.round(Math.min((w - l - r) / 7, (h - t) / 6)), 36, 54), gap = Math.max(4, Math.round(u * 0.07));
     const big = Math.round(u * 2.4), small = Math.round(u * 0.72), edge = 12, step = u + gap, bag = Math.max(32, 22 * s), bagX = w / 2 + (91 + (video.attack === 2 ? 26 : 8)) * s + bag / 2, beside = bagX + bag / 2 <= w - r - 2;
     // 哪一边和快捷栏左右挤在一起，就把那一边抬到生命值上面；副手有东西、只碰到副手那一格时，只抬潜行键
     const lift = tight => h - (tight ? 44 * s + 8 : edge), stickEnd = l + edge + big, sneakEnd = stickEnd + gap + u, hold = w / 2 - (offhand[0] ? 121 : 92) * s,
