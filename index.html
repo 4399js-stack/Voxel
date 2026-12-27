@@ -906,69 +906,85 @@ async function main() {
     { binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { viewDimension: "3d", sampleType: "unfilterable-float" } }] });
   const bornTex = device.createTexture({ size: [128, 24, 128], dimension: "3d", format: "r32float", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
   const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
-  const pipe = (vs, fs, buffers, topology, depthWrite, compare, cull = "none", blend) => device.createRenderPipeline({
-    layout,
-    vertex: { module, entryPoint: vs, buffers },
-    fragment: { module, entryPoint: fs, targets: [{ format, blend }] },
-    primitive: { topology, cullMode: cull },
-    depthStencil: { format: "depth24plus", depthWriteEnabled: depthWrite, depthCompare: compare },
-    multisample: { count: 4 },
-  });
-  const cubeLayout = [{ arrayStride: 16, attributes: [
-    { shaderLocation: 0, offset: 0, format: "float32x3" },
-    { shaderLocation: 1, offset: 12, format: "uint32" }] }];
-  const solidPipe = pipe("vs", "fs", cubeLayout, "triangle-list", true, "less", "back");
-  const loosePipe = pipe("vs", "fs", cubeLayout, "triangle-list", true, "less");
-  const dustPipe = pipe("vsDust", "fsDust", [{ arrayStride: 32, stepMode: "instance", attributes: [
-    { shaderLocation: 0, offset: 0, format: "float32x4" },
-    { shaderLocation: 1, offset: 16, format: "float32x4" }] }], "triangle-list", true, "less");
-  const skyPipe = pipe("vsSky", "fsSky", [], "triangle-list", false, "less-equal");
-  const cloudPipe = pipe("vsSky", "fsCloud", [], "triangle-list", false, "less", "none", { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" } });
-  const linePipe = pipe("vsLine", "fsLine", [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] }], "triangle-list", false, "less-equal", "none",
-    { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" } });
-
-  const plainLayout = [{ arrayStride: 24, attributes: [
-    { shaderLocation: 0, offset: 0, format: "float32x3" },
-    { shaderLocation: 1, offset: 12, format: "float32x2" },
-    { shaderLocation: 2, offset: 20, format: "uint32" }] }];
-  const rows = [0, 1, 2].map(i => ({ shaderLocation: i, offset: i * 16, format: "float32x4" }));   // 摆放矩阵的三行
-  const boxLayout = [{ arrayStride: 96, stepMode: "instance", attributes: [...rows, { shaderLocation: 3, offset: 48, format: "float32x4" }, { shaderLocation: 4, offset: 64, format: "float32x4" }, { shaderLocation: 5, offset: 80, format: "float32x3" }, { shaderLocation: 6, offset: 92, format: "uint32" }] }];
-  const lumpLayout = [{ arrayStride: 56, stepMode: "instance", attributes: [...rows, { shaderLocation: 3, offset: 48, format: "uint32" }, { shaderLocation: 4, offset: 52, format: "float32" }] }];
-  const itemLayout = [{ arrayStride: 52, stepMode: "instance", attributes: [...rows, { shaderLocation: 3, offset: 48, format: "uint32" }] },
-    { arrayStride: 32, attributes: [{ shaderLocation: 4, offset: 0, format: "float32x3" }, { shaderLocation: 5, offset: 12, format: "float32x2" }, { shaderLocation: 6, offset: 20, format: "float32x3" }] }];
-  const alphaBlend = { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" } };
-  const plainPipe = pipe("vsPlain", "fsPlain", plainLayout, "triangle-list", true, "less");              // 熔岩
-  const cutoutPipe = pipe("vsPlain", "fsCutout", plainLayout, "triangle-list", true, "less", "back");   // 树苗和平面物品
-  const waterPipe = pipe("vsPlain", "fsPlain", plainLayout, "triangle-list", true, "less", "none", alphaBlend);
-  const mistPipe = (vs, fs, buffers) => device.createRenderPipeline({ layout, vertex: { module, entryPoint: vs, buffers },
-    fragment: { module, entryPoint: fs, targets: [{ format: "rgba16float", blend: { color: { srcFactor: "one", dstFactor: "one" }, alpha: { srcFactor: "one", dstFactor: "one" } } },
-      { format: "r8unorm", blend: { color: { srcFactor: "zero", dstFactor: "one-minus-src" }, alpha: { srcFactor: "zero", dstFactor: "one" } } }] },
-    primitive: { topology: "triangle-list" }, depthStencil: { format: "depth24plus", depthWriteEnabled: false, depthCompare: "less" }, multisample: { count: 4 } });
-  const waterMist = mistPipe("vsPlain", "fsPlainMist", plainLayout), mobMist = mistPipe("vsPlain", "fsMobMist", plainLayout), cloudMist = mistPipe("vsSky", "fsCloudMist", []);
-  const mobSolidPipe = pipe("vsPlain", "fsMobSolid", plainLayout, "triangle-list", true, "less");
   const mergeLayout = device.createBindGroupLayout({ entries: [0, 1].map(binding => ({ binding, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } })) });
-  const mergePipe = device.createRenderPipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bgl, mergeLayout] }), vertex: { module, entryPoint: "vsSky" },
-    fragment: { module, entryPoint: "fsMerge", targets: [{ format, blend: alphaBlend }] }, primitive: { topology: "triangle-list" },
-    depthStencil: { format: "depth24plus", depthWriteEnabled: false, depthCompare: "always" }, multisample: { count: 4 } });
-  const boxPipe = pipe("vsBox", "fsMob", boxLayout, "triangle-list", true, "less", "none", alphaBlend);
-  const lumpPipe = pipe("vsLump", "fs", lumpLayout, "triangle-list", true, "less");
-  const itemPipe = pipe("vsItem", "fsCutout", itemLayout, "triangle-list", true, "less", "back");
-  const mobPipe = pipe("vsPlain", "fsMob", plainLayout, "triangle-list", true, "less", "none", alphaBlend);
-  const shadowPipe = pipe("vsPlain", "fsShadow", plainLayout, "triangle-list", false, "less", "none", alphaBlend);
-  const signPipe = pipe("vsPlain", "fsSign", plainLayout, "triangle-list", false, "less", "back");
-  const firePipe = pipe("vsPlain", "fsFire", plainLayout, "triangle-list", false, "always", "none", alphaBlend);
-  const overPipe = pipe("vsSky", "fsOver", [], "triangle-list", false, "always", "none", alphaBlend);
-  const crackPipe = pipe("vsCrack", "fsCrack", [], "triangle-list", false, "less", "back", { color: { srcFactor: "dst", dstFactor: "src" }, alpha: { srcFactor: "zero", dstFactor: "one" } });
+  function makeScenePipelines(samples) {
+    const pipe = (vs, fs, buffers, topology, depthWrite, compare, cull = "none", blend) => device.createRenderPipeline({
+      layout,
+      vertex: { module, entryPoint: vs, buffers },
+      fragment: { module, entryPoint: fs, targets: [{ format, blend }] },
+      primitive: { topology, cullMode: cull },
+      depthStencil: { format: "depth24plus", depthWriteEnabled: depthWrite, depthCompare: compare },
+      multisample: { count: samples },
+    });
+    const cubeLayout = [{ arrayStride: 16, attributes: [
+      { shaderLocation: 0, offset: 0, format: "float32x3" },
+      { shaderLocation: 1, offset: 12, format: "uint32" }] }];
+    const solidPipe = pipe("vs", "fs", cubeLayout, "triangle-list", true, "less", "back");
+    const loosePipe = pipe("vs", "fs", cubeLayout, "triangle-list", true, "less");
+    const dustPipe = pipe("vsDust", "fsDust", [{ arrayStride: 32, stepMode: "instance", attributes: [
+      { shaderLocation: 0, offset: 0, format: "float32x4" },
+      { shaderLocation: 1, offset: 16, format: "float32x4" }] }], "triangle-list", true, "less");
+    const skyPipe = pipe("vsSky", "fsSky", [], "triangle-list", false, "less-equal");
+    const cloudPipe = pipe("vsSky", "fsCloud", [], "triangle-list", false, "less", "none", { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" } });
+    const linePipe = pipe("vsLine", "fsLine", [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] }], "triangle-list", false, "less-equal", "none",
+      { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" } });
+  
+    const plainLayout = [{ arrayStride: 24, attributes: [
+      { shaderLocation: 0, offset: 0, format: "float32x3" },
+      { shaderLocation: 1, offset: 12, format: "float32x2" },
+      { shaderLocation: 2, offset: 20, format: "uint32" }] }];
+    const rows = [0, 1, 2].map(i => ({ shaderLocation: i, offset: i * 16, format: "float32x4" }));   // 摆放矩阵的三行
+    const boxLayout = [{ arrayStride: 96, stepMode: "instance", attributes: [...rows, { shaderLocation: 3, offset: 48, format: "float32x4" }, { shaderLocation: 4, offset: 64, format: "float32x4" }, { shaderLocation: 5, offset: 80, format: "float32x3" }, { shaderLocation: 6, offset: 92, format: "uint32" }] }];
+    const lumpLayout = [{ arrayStride: 56, stepMode: "instance", attributes: [...rows, { shaderLocation: 3, offset: 48, format: "uint32" }, { shaderLocation: 4, offset: 52, format: "float32" }] }];
+    const itemLayout = [{ arrayStride: 52, stepMode: "instance", attributes: [...rows, { shaderLocation: 3, offset: 48, format: "uint32" }] },
+      { arrayStride: 32, attributes: [{ shaderLocation: 4, offset: 0, format: "float32x3" }, { shaderLocation: 5, offset: 12, format: "float32x2" }, { shaderLocation: 6, offset: 20, format: "float32x3" }] }];
+    const alphaBlend = { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" } };
+    const plainPipe = pipe("vsPlain", "fsPlain", plainLayout, "triangle-list", true, "less");              // 熔岩
+    const cutoutPipe = pipe("vsPlain", "fsCutout", plainLayout, "triangle-list", true, "less", "back");   // 树苗和平面物品
+    const waterPipe = pipe("vsPlain", "fsPlain", plainLayout, "triangle-list", true, "less", "none", alphaBlend);
+    const mistPipe = (vs, fs, buffers) => device.createRenderPipeline({ layout, vertex: { module, entryPoint: vs, buffers },
+      fragment: { module, entryPoint: fs, targets: [{ format: "rgba16float", blend: { color: { srcFactor: "one", dstFactor: "one" }, alpha: { srcFactor: "one", dstFactor: "one" } } },
+        { format: "r8unorm", blend: { color: { srcFactor: "zero", dstFactor: "one-minus-src" }, alpha: { srcFactor: "zero", dstFactor: "one" } } }] },
+      primitive: { topology: "triangle-list" }, depthStencil: { format: "depth24plus", depthWriteEnabled: false, depthCompare: "less" }, multisample: { count: samples } });
+    const waterMist = mistPipe("vsPlain", "fsPlainMist", plainLayout), mobMist = mistPipe("vsPlain", "fsMobMist", plainLayout), cloudMist = mistPipe("vsSky", "fsCloudMist", []);
+    const mobSolidPipe = pipe("vsPlain", "fsMobSolid", plainLayout, "triangle-list", true, "less");
+    const mergePipe = device.createRenderPipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bgl, mergeLayout] }), vertex: { module, entryPoint: "vsSky" },
+      fragment: { module, entryPoint: "fsMerge", targets: [{ format, blend: alphaBlend }] }, primitive: { topology: "triangle-list" },
+      depthStencil: { format: "depth24plus", depthWriteEnabled: false, depthCompare: "always" }, multisample: { count: samples } });
+    const boxPipe = pipe("vsBox", "fsMob", boxLayout, "triangle-list", true, "less", "none", alphaBlend);
+    const lumpPipe = pipe("vsLump", "fs", lumpLayout, "triangle-list", true, "less");
+    const itemPipe = pipe("vsItem", "fsCutout", itemLayout, "triangle-list", true, "less", "back");
+    const mobPipe = pipe("vsPlain", "fsMob", plainLayout, "triangle-list", true, "less", "none", alphaBlend);
+    const shadowPipe = pipe("vsPlain", "fsShadow", plainLayout, "triangle-list", false, "less", "none", alphaBlend);
+    const signPipe = pipe("vsPlain", "fsSign", plainLayout, "triangle-list", false, "less", "back");
+    const firePipe = pipe("vsPlain", "fsFire", plainLayout, "triangle-list", false, "always", "none", alphaBlend);
+    const overPipe = pipe("vsSky", "fsOver", [], "triangle-list", false, "always", "none", alphaBlend);
+    const crackPipe = pipe("vsCrack", "fsCrack", [], "triangle-list", false, "less", "back", { color: { srcFactor: "dst", dstFactor: "src" }, alpha: { srcFactor: "zero", dstFactor: "one" } });
+    return { solidPipe, loosePipe, dustPipe, skyPipe, cloudPipe, linePipe, plainPipe, cutoutPipe, waterPipe, mobSolidPipe, boxPipe, lumpPipe, itemPipe, mobPipe, shadowPipe, signPipe, firePipe, overPipe, crackPipe, waterMist, mobMist, cloudMist, mergePipe };
+  }
   const ubo = device.createBuffer({ size: 304, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const LAYERS = 178;  // 0-15 见着色器，16 基岩，17 水下遮罩，18 树苗，19-23 沙子、沙砾、煤、铁、金矿石，24 原木侧面，25 年轮，26 树叶，27 玻璃，28 海绵，29 湿海绵，30-45 羊毛，46-49 花和蘑菇，50 金块，51 箭，52 告示牌，53 铁块，54 苔石，55-57 TNT 侧面、顶面、底面，58 红砖块，59 书架，60 台阶侧面，61 平滑石头，62 黑曜石，63 火把，64-105 盔甲、工具、武器、苹果、原材料，106 钻石矿石，107 钻石块，108-110 箱子的顶面、侧面、正面，111-113 木棍、碗、蘑菇煲，114-116 工作台的顶面、侧面、正面，117-119 火药、线、羽毛，120-127 锄、小麦种子、小麦、面包，128-129 干和湿的耕地，130-137 小麦的八个阶段，138-148 金和钻石盔甲、燧石、生猪排、熟猪排，149-152 熔炉的顶面、侧面、正面、烧着的正面，153 画（编号最多到 255）
   const texUsage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
 
   // ---- 视频设置：和存档分开，存在浏览器里 ----
   const VIDEO_KEY = "voxel-dig-video";
-  const video = { fps: 120, idle: 1, gui: 0, bright: 50, preset: 3, view: 6, smooth: 1, clouds: 2, particles: 0, mip: 4, blur: 5, cloudFar: 128, leaves: 1, filter: 2, aniso: 3, builder: 1, sim: 8, shadows: 1, entity: 100, oit: 0, vignette: 1, attack: 1, fade: 15 };
-  const limits = { fps: [10, 260], idle: [0, 1], gui: [0, 99], bright: [0, 100], preset: [0, 3], view: [2, 32], smooth: [0, 1], clouds: [0, 2], particles: [0, 2], mip: [0, 4], blur: [0, 10], cloudFar: [2, 128], leaves: [0, 1], filter: [0, 2], aniso: [1, 3], builder: [0, 2], sim: [5, 32], shadows: [0, 1], entity: [50, 500], oit: [0, 1], vignette: [0, 1], attack: [0, 2], fade: [0, 40] };
+  const video = { fps: 120, idle: 1, gui: 0, bright: 50, preset: 3, view: 6, smooth: 1, clouds: 2, particles: 0, mip: 4, blur: 5, cloudFar: 128, leaves: 1, filter: 2, aniso: 3, builder: 1, sim: 8, shadows: 1, entity: 100, oit: 0, msaa: 1, vignette: 1, attack: 1, fade: 15 };
+  const limits = { fps: [10, 260], idle: [0, 1], gui: [0, 99], bright: [0, 100], preset: [0, 3], view: [2, 32], smooth: [0, 1], clouds: [0, 2], particles: [0, 2], mip: [0, 4], blur: [0, 10], cloudFar: [2, 128], leaves: [0, 1], filter: [0, 2], aniso: [1, 3], builder: [0, 2], sim: [5, 32], shadows: [0, 1], entity: [50, 500], oit: [0, 1], msaa: [0, 1], vignette: [0, 1], attack: [0, 2], fade: [0, 40] };
   try { const saved = JSON.parse(localStorage.getItem(VIDEO_KEY)) ?? {}; for (const [k, [lo, hi]] of Object.entries(limits)) if (Number.isInteger(saved[k])) video[k] = Math.max(lo, Math.min(hi, saved[k])); } catch {}
   wasm.set_look(video.smooth, video.leaves);
+  // 两套管线按需建立并缓存；改变抗锯齿不重载世界，也不重建区块网格。
+  let sampleCount = video.msaa ? 4 : 1;
+  const scenePipelines = new Map([[sampleCount, makeScenePipelines(sampleCount)]]);
+  let { solidPipe, loosePipe, dustPipe, skyPipe, cloudPipe, linePipe, plainPipe, cutoutPipe, waterPipe, mobSolidPipe, boxPipe, lumpPipe, itemPipe, mobPipe, shadowPipe, signPipe, firePipe, overPipe, crackPipe, waterMist, mobMist, cloudMist, mergePipe } = scenePipelines.get(sampleCount);
+  function updateScenePipelines() {
+    const next = video.msaa ? 4 : 1;
+    if (next === sampleCount) return;
+    if (!scenePipelines.has(next)) scenePipelines.set(next, makeScenePipelines(next));
+    ({ solidPipe, loosePipe, dustPipe, skyPipe, cloudPipe, linePipe, plainPipe, cutoutPipe, waterPipe, mobSolidPipe, boxPipe, lumpPipe, itemPipe, mobPipe, shadowPipe, signPipe, firePipe, overPipe, crackPipe, waterMist, mobMist, cloudMist, mergePipe } = scenePipelines.get(next));
+    sampleCount = next;
+    cachedTerrain = null; lastTerrainKey = "";
+    specialBundles.clear();
+  }
 
   let tiles, skinTex, fluidTex, bind;
   const sampler = device.createSampler({ addressModeU: "repeat", addressModeV: "repeat",
@@ -1871,7 +1887,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     let stats;
     if(key===lastTerrainKey&&bind===lastTerrainBind&&plan.length){
       if(!cachedTerrain){
-        const encoder=device.createRenderBundleEncoder({colorFormats:[format],depthStencilFormat:"depth24plus",sampleCount:4});
+        const encoder=device.createRenderBundleEncoder({colorFormats:[format],depthStencilFormat:"depth24plus",sampleCount});
         encoder.setBindGroup(0,bind);encoder.setPipeline(solidPipe);
         stats=encodeTerrainPlan(encoder,plan);cachedTerrain={bundle:encoder.finish(),stats};
       }else terrainStats.bundleHits++;
@@ -4313,7 +4329,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   // ---- 视频设置（分组和顺序按原版）：没有对应功能的是灰色 ----
   const onOff = v => v ? "开" : "关", chunks = v => `${v}个区块`;
   // 预设改哪些项：流畅、高品质、极佳！
-  const PRESETS = { view: [8, 16, 32], clouds: [1, 2, 2], particles: [1, 0, 0], mip: [2, 4, 4], blur: [2, 5, 5], cloudFar: [32, 64, 128], leaves: [0, 1, 1], filter: [0, 1, 2], aniso: [1, 1, 2], sim: [6, 12, 12], shadows: [0, 1, 1], entity: [75, 100, 125], oit: [0, 0, 1] };
+  const PRESETS = { view: [8, 16, 32], clouds: [1, 2, 2], particles: [1, 0, 0], mip: [2, 4, 4], blur: [2, 5, 5], cloudFar: [32, 64, 128], leaves: [0, 1, 1], filter: [0, 1, 2], aniso: [1, 1, 2], sim: [6, 12, 12], shadows: [0, 1, 1], entity: [75, 100, 125], oit: [0, 0, 1], msaa: [0, 1, 1] };
   // 每项：[名称, 设置名, 显示, 滑块 [最小, 最大, 步长] 或轮换的值]；设置名为空的是灰色
   const VIDEO = [
     ["显示"],
@@ -4331,6 +4347,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     ["实体阴影", "shadows", onOff, () => [0, 1]], ["实体渲染距离", "entity", v => `${v}%`, [50, 500, 25]],
     ["菜单背景模糊程度", "blur", v => v ? String(v) : "关", [0, 10, 1]], ["云层距离", "cloudFar", chunks, [2, 128, 1]],
     ["可透视树叶", "leaves", onOff, () => [0, 1]], ["改进透明显示", "oit", onOff, () => [0, 1]],
+    ["抗锯齿（MSAA）", "msaa", v => v ? "4×" : "关", () => [0, 1]],
     ["纹理过滤", "filter", v => ["无", "RGSS", "各向异性"][v], () => [0, 1, 2]], ["各向异性过滤", "aniso", v => `${2 ** v}x`, [1, 3, 1]],
     ["天气效果半径", "", "关"],
     ["偏好设置"],
@@ -5864,22 +5881,26 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
 
   // ---- 渲染 ----
-  let color, depth, mistTex = null;
+  let color, depth, targetSamples = 0, mistTex = null;
   function fitMist(on) {   // 只在打开改进透明显示时占显存
-    if (mistTex && (!on || mistTex.w !== canvas.width || mistTex.h !== canvas.height)) { for (const t of mistTex.all) t.destroy(); mistTex = null; }
+    if (mistTex && (!on || mistTex.samples !== sampleCount || mistTex.w !== canvas.width || mistTex.h !== canvas.height)) { for (const t of mistTex.all) t.destroy(); mistTex = null; }
     if (!on || mistTex) return;
     const w = canvas.width, h = canvas.height, make = (format, sampleCount) => device.createTexture({ size: [w, h], format, sampleCount, usage: GPUTextureUsage.RENDER_ATTACHMENT | (sampleCount > 1 ? 0 : GPUTextureUsage.TEXTURE_BINDING) });
-    const all = [make("rgba16float", 4), make("r8unorm", 4), make("rgba16float", 1), make("r8unorm", 1)];
-    mistTex = { w, h, all, group: device.createBindGroup({ layout: mergeLayout, entries: [2, 3].map((k, binding) => ({ binding, resource: all[k].createView() })) }) };
+    const all = [make("rgba16float", sampleCount), make("r8unorm", sampleCount)];
+    if (sampleCount > 1) all.push(make("rgba16float", 1), make("r8unorm", 1));
+    const resolved = sampleCount > 1 ? all.slice(2) : all;
+    mistTex = { w, h, samples: sampleCount, all, group: device.createBindGroup({ layout: mergeLayout, entries: resolved.map((t, binding) => ({ binding, resource: t.createView() })) }) };
   }
   function resize() {
+    updateScenePipelines();
     const dpr = Math.min(devicePixelRatio || 1, 2);
     const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
-    if (canvas.width === w && canvas.height === h && color) return;
+    if (canvas.width === w && canvas.height === h && depth && targetSamples === sampleCount) return;
     canvas.width = w; canvas.height = h;
     color?.destroy(); depth?.destroy();
-    const make = f => device.createTexture({ size: [w, h], format: f, sampleCount: 4, usage: GPUTextureUsage.RENDER_ATTACHMENT });
-    color = make(format); depth = make("depth24plus");
+    const make = f => device.createTexture({ size: [w, h], format: f, sampleCount, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    color = sampleCount > 1 ? make(format) : null;
+    depth = make("depth24plus"); targetSamples = sampleCount;
   }
   // ---- 区块段：视锥剔除与网格重建 ----
   const planes = new Float32Array(24);
@@ -5942,6 +5963,42 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     return false;
   }
   const visible = [], waiting = [];
+  let specialRevision=0;
+  const specialBundles=new Map();
+  Object.assign(terrainStats,{specialBundleHits:0,specialBundleBuilds:0,specialDrawCalls:0});
+  // 保持原绘制顺序。只缓存绑定和绘制命令，不复制顶点、不改变透明排序。
+  function drawSpecial(pass, name, entries, encode, mist=false) {
+    terrainStats.specialDrawCalls+=entries.length;
+    if(entries.length<8) { specialBundles.delete(name); encode(pass,entries); return; }
+    const key=entries.map(s=>s.i+"/"+(s.wet.drawRevision||0)).join(",");
+    let cache=specialBundles.get(name);
+    if(!cache||cache.key!==key||cache.bind!==bind||cache.samples!==sampleCount) {
+      specialBundles.set(name,{key,bind,samples:sampleCount,bundle:null});
+      encode(pass,entries);
+      return;
+    }
+    if(!cache.bundle) {
+      const enc=device.createRenderBundleEncoder({
+        colorFormats:mist?["rgba16float","r8unorm"]:[format],depthStencilFormat:"depth24plus",
+        depthReadOnly:mist,sampleCount
+      });
+      enc.setBindGroup(0,bind);
+      encode(enc,entries);
+      cache.bundle=enc.finish();
+      terrainStats.specialBundleBuilds++;
+    } else terrainStats.specialBundleHits++;
+    pass.executeBundles([cache.bundle]);
+    pass.setBindGroup(0,bind); // executeBundles 清除绑定状态。
+  }
+  function encodeSpecial(pass,entries,kind) {
+    pass.setPipeline(kind==="lava"?plainPipe:kind==="plants"?cutoutPipe:kind==="mist"?waterMist:waterPipe);
+    for(const {wet:o} of entries) {
+      pass.setVertexBuffer(0,o.buf);
+      if(kind==="lava") pass.draw(o.lava);
+      else if(kind==="plants") pass.draw(o.plants,1,o.lava+o.water);
+      else { pass.setIndexBuffer(o.indexBuf,o.indexType);pass.drawIndexed(o.water,1,0,o.lava); }
+    }
+  }
   const nearFirst = (a, b) => a.dist - b.dist;
   // 区块构建器：哪些段要当帧在主线程建好。半阻塞 = 玩家自己改动的；完全阻塞 = 再加上附近方块变了的；多线程 = 全交给后台，边上可能闪一下空洞
   const urgentNow = s => dirty[s.i] === DIRTY_BLOCK && (video.builder > 0 && !!s.own || video.builder === 2 && s.dist < 768);
@@ -5979,7 +6036,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   Object.assign(terrainStats,{waterSortBytes:0,waterSortBytesOriginal:0,waterSorts:0,waterOrderChecks:0,waterSortSkipped:0,waterRadiusHits:0,waterDeferred:0,waterIndexBytes:0,frustumEntityCulled:0,occlusionEntityCulled:0,fogCulled:0,uploadedThisFrame:0,uploadBudget:0,rebuildsThisFrame:0});
   function releaseWater(o) {
     if (o.indexBuf) { o.indexBuf.destroy(); terrainStats.waterIndexBytes-=o.indexCap; }
-    Object.assign(o,{indexBuf:null,indexCap:0,indexType:null,indices:null,centers:null,order:null,depths:null,sorted:"",sortCam:null,sortRadius2:0});
+    Object.assign(o,{indexBuf:null,indexCap:0,indexType:null,indices:null,centers:null,order:null,depths:null,indexReady:false,sorted:"",sortCam:null,sortRadius2:0});
   }
   function prepareWater(o, water) {
     if (!water.n) { releaseWater(o); return; }
@@ -6004,14 +6061,18 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       for(let k=0;k<6&&o.flat;k++)o.flat=f[i*36+k*6+1]===f[1];
       for(let k=0;k<3;k++) o.centers[i*3+k]=(f[i*36+k]+f[i*36+12+k])*0.5+o.org[k];
     }
-    o.sorted="";o.sortCam=null;o.sortRadius2=0;
+    o.sorted="";o.sortCam=null;o.sortRadius2=0;o.indexReady=false;
     device.queue.writeBuffer(o.buf,o.lava*24,water.data,0,count*24);
     terrainStats.uploadedThisFrame+=count*24;
   }
   function meshFluid(s) {
     const o = s.wet;
+    if (!loose[s.i]) {
+      if (o.buf) { o.buf.destroy(); releaseWater(o); Object.assign(o,{buf:null,cap:0,lava:0,water:0,plants:0,drawRevision:++specialRevision}); }
+      return;
+    }
+    const before = [o.buf,o.indexBuf,o.indexType,o.lava,o.water,o.plants];
     for (const m of wetMesh) m.n = 0;
-    if (!loose[s.i] && !o.buf) return;
     o.org = [Math.floor(s.x / PERIOD) * PERIOD, 0, Math.floor(s.z / PERIOD) * PERIOD];
     const keep = [...org];
     org.splice(0, 3, ...o.org);
@@ -6020,12 +6081,14 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     org.splice(0, 3, ...keep);
     const [lava, water, plants] = wetMesh;
     o.lava = lava.n; o.water = water.n; o.plants = plants.n; o.sorted = "";
-    if (!lava.n && !water.n && !plants.n) { o.buf?.destroy(); releaseWater(o); o.buf = null; o.cap = 0; return; }
+    if (!lava.n && !water.n && !plants.n) { o.buf?.destroy(); releaseWater(o); o.buf = null; o.cap = 0; o.drawRevision=++specialRevision; return; }
     fitPlain(o, (lava.n + water.n + plants.n) * 24);
     if (plants.n) device.queue.writeBuffer(o.buf, (lava.n + water.n) * 24, plants.data, 0, plants.n * 24);
     if (lava.n) device.queue.writeBuffer(o.buf, 0, lava.data, 0, lava.n * 24);
     terrainStats.uploadedThisFrame+=(lava.n+plants.n)*24;
     prepareWater(o,water);
+    const after=[o.buf,o.indexBuf,o.indexType,o.lava,o.water,o.plants];
+    if(before.some((v,i)=>v!==after[i])) o.drawRevision=++specialRevision;
   }
   // 原版的 cross 模型：两片对角交叉的贴图，正反两面都不镜像；没有方向阴影和遮蔽，亮度取自己这一格
   function plantCell(x, y, z, b) {
@@ -6160,6 +6223,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if(range) {
       const width=o.indices.BYTES_PER_ELEMENT,from=range[0]&~1,to=Math.min(o.indices.length,range[1]+1&~1),bytes=(to-from)*width;
       device.queue.writeBuffer(o.indexBuf,from*width,o.indices,from,to-from);
+      o.indexReady=true;
       terrainStats.waterSortBytes+=bytes;terrainStats.uploadedThisFrame+=bytes;uploads.water+=bytes;
     }
     return true;
@@ -6171,7 +6235,16 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     let full=false,near=0;
     const one=s=>{
       const o=s.wet;
-      if(!o.indexBuf||o.sortCam&&(o.flat||video.oit))return;   // 改进透明显示时不用排序，只要写过一次索引
+      if(!o.indexBuf)return;
+      if(video.oit) { // 加权混合不依赖顺序，新网格直接上传顺序索引。
+        if(!o.indexReady) {
+          device.queue.writeBuffer(o.indexBuf,0,o.indices);
+          const bytes=o.indices.byteLength;
+          o.indexReady=true;terrainStats.uploadedThisFrame+=bytes;uploads.water+=bytes;
+        }
+        return;
+      }
+      if(o.sortCam&&o.flat)return;
       if(full&&o.sortCam){terrainStats.waterDeferred++;return;}
       if(sortWater(s,cam)&&!full)full=uploads.water>=most||performance.now()-start>1.5;
     };
@@ -6466,8 +6539,9 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const cloudy = video.clouds && !within, soft = !!video.oit && (cloudy || glowCount > 0 || visible.some(s => s.wet.water));
     fitMist(!!video.oit);
     const screenView = (shotTo ?? ctx.getCurrentTexture()).createView();
+    const sceneView = color ? color.createView() : screenView;
     let pass = enc.beginRenderPass({
-      colorAttachments: [{ view: color.createView(), resolveTarget: soft ? undefined : screenView, loadOp: "clear", storeOp: soft ? "store" : "discard", clearValue: [0, 0, 0, 1] }],
+      colorAttachments: [{ view: sceneView, resolveTarget: sampleCount > 1 && !soft ? screenView : undefined, loadOp: "clear", storeOp: soft || sampleCount === 1 ? "store" : "discard", clearValue: [0, 0, 0, 1] }],
       depthStencilAttachment: { view: depth.createView(), depthClearValue: 1, depthLoadOp: "clear", depthStoreOp: soft ? "store" : "discard" },
     });
     pass.setBindGroup(0, bind);
@@ -6475,11 +6549,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     drawTerrain(pass, terrainPlan);
     if (playerCount) { pass.setVertexBuffer(0, playerBuf); pass.draw(playerCount); }
     if (looseCount) { pass.setPipeline(lumpPipe); pass.setVertexBuffer(0, lumpBatch.buf); pass.draw(36, looseCount); }
-    pass.setPipeline(plainPipe);
-    for (const s of visible) if (s.wet.lava) { pass.setVertexBuffer(0, s.wet.buf); pass.draw(s.wet.lava); }
-    pass.setPipeline(cutoutPipe);
-    for (const { wet } of visible) if (wet.plants) { pass.setVertexBuffer(0, wet.buf); pass.draw(wet.plants, 1, wet.lava + wet.water); }
-    if (flatCount) { pass.setVertexBuffer(0, flatLoose.buf); pass.draw(flatCount); }
+    terrainStats.specialDrawCalls=0;
+    drawSpecial(pass,"lava",visible.filter(s=>s.wet.lava),(p,e)=>encodeSpecial(p,e,"lava"));
+    drawSpecial(pass,"plants",visible.filter(s=>s.wet.plants),(p,e)=>encodeSpecial(p,e,"plants"));
+    if (flatCount) { pass.setPipeline(cutoutPipe); pass.setVertexBuffer(0, flatLoose.buf); pass.draw(flatCount); }
     if (itemPlan.length) { pass.setPipeline(itemPipe); pass.setVertexBuffer(0, itemBatch.buf); for (const [m, first, n] of itemPlan) { pass.setVertexBuffer(1, m.buf); pass.draw(m.n, n, 0, first); } }
     if (boxCount) { pass.setPipeline(boxPipe); pass.setVertexBuffer(0, boxBatch.buf); pass.draw(36, boxCount); }
     if (mobCount) { pass.setPipeline(mobPipe); pass.setVertexBuffer(0, mobMesh.buf); pass.draw(mobCount); }
@@ -6490,27 +6563,23 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     pass.draw(3);
     if (hit) { pass.setPipeline(linePipe); pass.setVertexBuffer(0, lineBuf); pass.draw(lineCount); }
     if (m[35] >= 0 && blockAt(...mining.cell) === GLASS) { pass.setPipeline(crackPipe); pass.draw(36); }
-    const drawWater = () => {
-      for (let i = visible.length - 1; i >= 0; i--) {
-        const { lava, water, buf, indexBuf, indexType } = visible[i].wet;
-        if (water && indexBuf) { pass.setVertexBuffer(0, buf); pass.setIndexBuffer(indexBuf,indexType); pass.drawIndexed(water,1,0,lava); }
-      }
-    };
+    const waterEntries=visible.filter(s=>s.wet.water&&s.wet.indexBuf).reverse();
+    const drawWater = mist => drawSpecial(pass,mist?"mist":"water",waterEntries,(p,e)=>encodeSpecial(p,e,mist?"mist":"water"),mist);
     if (soft) {
       if (glowCount) { pass.setPipeline(mobSolidPipe); pass.setVertexBuffer(0, glowMesh.buf); pass.draw(glowCount); }
       pass.end();
       const [sum, hide, sumOut, hideOut] = mistTex.all.map(t => t.createView());
       pass = enc.beginRenderPass({
-        colorAttachments: [{ view: sum, resolveTarget: sumOut, loadOp: "clear", storeOp: "discard", clearValue: [0, 0, 0, 0] }, { view: hide, resolveTarget: hideOut, loadOp: "clear", storeOp: "discard", clearValue: [1, 0, 0, 0] }],
+        colorAttachments: [{ view: sum, resolveTarget: sumOut, loadOp: "clear", storeOp: sampleCount === 1 ? "store" : "discard", clearValue: [0, 0, 0, 0] }, { view: hide, resolveTarget: hideOut, loadOp: "clear", storeOp: sampleCount === 1 ? "store" : "discard", clearValue: [1, 0, 0, 0] }],
         depthStencilAttachment: { view: depth.createView(), depthReadOnly: true },
       });
       pass.setBindGroup(0, bind);
       if (glowCount) { pass.setPipeline(mobMist); pass.setVertexBuffer(0, glowMesh.buf); pass.draw(glowCount); }
-      pass.setPipeline(waterMist); drawWater();
+      drawWater(true);
       if (cloudy) { pass.setPipeline(cloudMist); pass.draw(3); }
       pass.end();
       pass = enc.beginRenderPass({
-        colorAttachments: [{ view: color.createView(), resolveTarget: screenView, loadOp: "load", storeOp: "discard" }],
+        colorAttachments: [{ view: sceneView, resolveTarget: sampleCount > 1 ? screenView : undefined, loadOp: "load", storeOp: sampleCount === 1 ? "store" : "discard" }],
         depthStencilAttachment: { view: depth.createView(), depthLoadOp: "load", depthStoreOp: "discard" },
       });
       pass.setBindGroup(0, bind); pass.setBindGroup(1, mistTex.group);
@@ -6518,7 +6587,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     } else {
       if (glowCount) { pass.setPipeline(mobPipe); pass.setVertexBuffer(0, glowMesh.buf); pass.draw(glowCount); }
       // 水最后画，由远到近
-      pass.setPipeline(waterPipe); drawWater();
+      drawWater(false);
       if (cloudy) { pass.setPipeline(cloudPipe); pass.draw(3); }
     }
     if (handCount || flatHandCount) {
@@ -9172,6 +9241,29 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   // 最大帧率；一分钟没有操作降到 30 帧，十分钟降到 10 帧（原版规则）
   // ==== F3 调试画面：排版和每行的写法按原版，只列这里真有的数据 ====
   let debugOn = false, debugTime = 0, drawnMobs = 0, fps = 0, fpsCount = 0, fpsTime = 0, tickMs = 0;
+  // 实际呈现帧间隔（包含卡顿），最近 240 帧；标题画面和后台标签页不混入游戏统计。
+  const frameHistory=new Float64Array(240);
+  let frameHistoryAt=0,frameHistoryCount=0,historyPlaying=false;
+  Object.assign(terrainStats,{frameSamples:0,frameP50Ms:0,frameP95Ms:0,frameP99Ms:0});
+  function recordFrameInterval(interval) {
+    if(!playing||document.hidden) { historyPlaying=false;return; }
+    if(!historyPlaying) {
+      historyPlaying=true;frameHistoryAt=frameHistoryCount=0;
+      Object.assign(terrainStats,{frameSamples:0,frameP50Ms:0,frameP95Ms:0,frameP99Ms:0});
+      return;
+    }
+    if(!Number.isFinite(interval)||interval<=0)return;
+    frameHistory[frameHistoryAt]=interval;
+    frameHistoryAt=(frameHistoryAt+1)%frameHistory.length;
+    frameHistoryCount=Math.min(frameHistoryCount+1,frameHistory.length);
+  }
+  function summarizeFrames() {
+    if(!frameHistoryCount)return;
+    const values=frameHistory.slice(0,frameHistoryCount).sort();
+    const pct=p=>values[Math.max(0,Math.ceil(values.length*p)-1)];
+    Object.assign(terrainStats,{frameSamples:values.length,frameP50Ms:pct(0.5),frameP95Ms:pct(0.95),frameP99Ms:pct(0.99)});
+  }
+  document.addEventListener("visibilitychange",()=>{historyPlaying=false;});
   const gpuName = (({ vendor, architecture, description } = {}) => description || [vendor, architecture].filter(Boolean).join(" ") || "unknown")(adapter.info);
   addEventListener("keydown", e => { if (e.code === "F3" && !atTitle) e.preventDefault(); }, true);
   addEventListener("keyup", e => { if (e.code === "F3" && !atTitle) { e.preventDefault(); toggleDebug(); } }, true);
@@ -9210,6 +9302,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const turn = ((yaw / DEG + 180) % 360 + 540) % 360 - 180, side = Math.abs(f[0]) > Math.abs(f[2]) ? f[0] > 0 ? 3 : 2 : f[2] > 0 ? 1 : 0;
     const [sky, block] = levelsAt(...eyes), [raw, special] = localLevel(), hostile = mobs.filter(m => MOBS[m.kind].range).length, cap = frameCap(performance.now());
     const left = ["Voxel (Minecraft Java 26.2 style)", `${fps} fps T: ${cap === Infinity ? "inf" : cap}`, `Integrated server @ ${num(tickMs, 1)}/50.0 ms`,
+      `Frame ms (p50/p95/p99): ${num(terrainStats.frameP50Ms,1)} / ${num(terrainStats.frameP95Ms,1)} / ${num(terrainStats.frameP99Ms,1)}`,
       `C: ${visible.length}/${loaded.size * NY} D: ${video.view}, pC: ${terrainStats.pending}, pU: ${terrainStats.workerJobs}`, `E: ${drawnMobs}/${mobs.length}, SD: ${video.sim}`, `P: ${dust.length + puffs.length}`,
       `SC: ${activeChunks().length}, MO: ${hostile}, C: ${mobs.length - hostile}`, "minecraft:overworld FC: 0", "",
       `XYZ: ${num(p[0], 3)} / ${num(p[1], 5)} / ${num(p[2], 3)}`, `Block: ${c.join(" ")}`, `Chunk: ${c.map(v => v >> 4).join(" ")} [${c[0] >> 4 & 31} ${c[2] >> 4 & 31} in r.${c[0] >> 9}.${c[2] >> 9}.mca]`,
@@ -9632,13 +9725,14 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     // 一帧最多补 10 刻，与原版相同
     const interval = now - last, dt = Math.min(0.5, Math.max(0, interval / 1000));
     last = now;
+    recordFrameInterval(interval);
     frameWorkStart=performance.now();
     const target=1000/Math.min(120,Number.isFinite(cap)?cap:120);
     frameHeadroom=Math.max(1,Math.min(8,frameHeadroom+(target-lastCpuFrame)*0.12));
     planUploads(interval,target);
     if (playing || invOpen || liveScreen()) update(dt);
     render(now / 1000);
-    if (++fpsCount && now - fpsTime >= 1000) { fps = Math.round(fpsCount * 1000 / (now - fpsTime)); fpsCount = 0; fpsTime = now; }
+    if (++fpsCount && now - fpsTime >= 1000) { fps = Math.round(fpsCount * 1000 / (now - fpsTime)); fpsCount = 0; fpsTime = now; summarizeFrames(); }
     drawDebug(now); drawChat(now); drawName(); drawSwing(); moveSplash(now); blinkCaret(now);
     if (invOpen && invDirty) drawInv();
     lastCpuFrame=performance.now()-frameWorkStart;
