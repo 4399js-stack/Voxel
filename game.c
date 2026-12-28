@@ -22,11 +22,12 @@ enum { MINY = -64, TALL = 384, SEC = 16, NY = TALL / SEC, CHUNK = 256 * TALL, SL
 //   207 亮着、208 灭了的红石火把（0 立着，1-4 墙上；亮着发出 7 级光）；209-214 红石粉（信号 0-15 + 16 * 四边连法，北南西东各 0 不连、1 连、2 往上爬，逢三进一）
 //   215 雪（层数 - 1）、216 仙人掌、217 甘蔗（长了几次，0-15）、218 橡木栅栏（北 1 + 南 2 + 西 4 + 东 8 连着）：碰撞高 1.5 格
 //   219 起编号虽然排在后面，却是普通的整块，网格也在这里画：219 荧石、220 南瓜、221-224 南瓜灯（朝北南西东）
+//   225 下界传送门（0 沿 x、1 沿 z）：没有碰撞，发出 11 级光，挖不动
 // 78 下界岩、79 灵魂沙（看着是整块，碰撞高 14/16）
 // 121 冰（有碰撞、半透明，光穿过时减 1，网格在 JS 里画）、122 雪块、123 黏土；124 只在网格里用：上面盖着雪的草方块
 // 80-95 立着的告示牌、96-99 墙上的告示牌（朝北南西东）：没有碰撞、不挡光，流体进不来
 enum { GRASS = 1, BEDROCK = 6, SAPLING = 8, LEAVES = 15, WATER = 16, LAVA = 32, FLUID_END = 48, PLACED_LEAVES = 50, GLASS = 51,
-       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, LADDER = 126, FIRE = 120, DOOR = 166, DOOR_UP = 182, RAIL = 190, RAIL_END = 200, DIAMOND_ORE = 109, CHEST = 130, CHEST_END = 142, FARM = 142, CROP = 150, CROP_END = 158, RED_ORE = 117, LIT_ORE = 118, CAGE = 119, ICE = 121, SNOW_BLOCK = 122, CLAY = 123, SNOWY = 124, WIDE = 200, WIDE_END = 225, CUBES = 219, GLOWSTONE = 219, PUMPKIN = 220, JACK = 221, SOUL_SAND = 79, WIRE_END = 215, SNOW = 215, CACTUS = 216, CANE = 217, FENCE = 218, STAIR = 200, STAIR_END = 202, IRON_DOOR = 202, LEVER = 203, BUTTON = 204, PLATE = 205, RED_TORCH = 207, WIRE = 209, LIT_FURNACE = 162, FURNACE_END = 166 };
+       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, LADDER = 126, FIRE = 120, DOOR = 166, DOOR_UP = 182, RAIL = 190, RAIL_END = 200, DIAMOND_ORE = 109, CHEST = 130, CHEST_END = 142, FARM = 142, CROP = 150, CROP_END = 158, RED_ORE = 117, LIT_ORE = 118, CAGE = 119, ICE = 121, SNOW_BLOCK = 122, CLAY = 123, SNOWY = 124, WIDE = 200, WIDE_END = 226, PORTAL = 225, NETHERRACK = 78, GRAVEL = 10, CUBES = 219, GLOWSTONE = 219, PUMPKIN = 220, JACK = 221, SOUL_SAND = 79, WIRE_END = 215, SNOW = 215, CACTUS = 216, CANE = 217, FENCE = 218, STAIR = 200, STAIR_END = 202, IRON_DOOR = 202, LEVER = 203, BUTTON = 204, PLATE = 205, RED_TORCH = 207, WIRE = 209, LIT_FURNACE = 162, FURNACE_END = 166 };
 enum { CLEAN = 0, DIRTY_LIGHT = 1, DIRTY_BLOCK = 2 };   // 段状态：只有光照变了 / 方块变了（要在当帧重建）
 enum { QUEUE = 1 << 18, TOUCHED = 1 << 18, HASH = 1 << 19 };
 
@@ -63,11 +64,11 @@ static inline int torch(int b) { return b >= TORCH && b < TORCH_END; }
 static inline int rail(int b) { return b >= RAIL && b < RAIL_END; }
 // 贴着一条边的薄板：梯子、门。126-129 梯子（朝北南西东）；166-181 门的下半（朝向 + 开着 4 + 合页在右 8），182-189 门的上半（板子朝哪边 + 贴图反过来 4）；190-199 铁轨
 static inline int panel(int b) { return (b >= LADDER && b < LADDER + 4) || (b >= DOOR && b < RAIL); }
-static inline int wide(int b) { return b >= WIDE && b < CUBES; }
+static inline int wide(int b) { return (b >= WIDE && b < CUBES) || b == PORTAL; }
 static inline int stair(int b) { return b >= STAIR && b < STAIR_END; }
-static inline int thin(int b) { return plant(b) || sign(b) || torch(b) || rail(b) || (b >= LEVER && b < WIRE_END) || b == SNOW || b == CANE; }   // 雪虽然有碰撞，别的地方都按薄的算
+static inline int thin(int b) { return plant(b) || sign(b) || torch(b) || rail(b) || (b >= LEVER && b < WIRE_END) || b == SNOW || b == CANE || b == PORTAL; }   // 雪虽然有碰撞，别的地方都按薄的算
 static inline int chest(int b) { return b >= CHEST && b < CHEST_END; }
-static inline int emits(int b) { return hot(b) || b == FIRE || b == GLOWSTONE || (b >= JACK && b < WIDE_END) ? 15 : torch(b) ? 14 : b >= LIT_FURNACE && b < FURNACE_END ? 13 : b == LIT_ORE ? 9 : b == RED_TORCH ? 7 : b == BROWN_MUSHROOM; }   // 方块自己发的光
+static inline int emits(int b) { return hot(b) || b == FIRE || b == GLOWSTONE || (b >= JACK && b < PORTAL) ? 15 : b == PORTAL ? 11 : torch(b) ? 14 : b >= LIT_FURNACE && b < FURNACE_END ? 13 : b == LIT_ORE ? 9 : b == RED_TORCH ? 7 : b == BROWN_MUSHROOM; }   // 方块自己发的光
 static inline int solid(int b) { return b && !thin(b) && !fluid(b) && b != FIRE; }          // 有碰撞
 static inline int halved(int b) { return b == SLAB || b == SLAB_TOP; }            // 只占半格
 static inline int low(int b) { return b == SLAB || farm(b); }                       // 底面是整面，顶面不到顶
@@ -85,8 +86,8 @@ static inline int at(int x, int y, int z) {   // 不在载入的范围里时是 
 }
 static inline int blockOf(int i) { return blockPage[i >> 12][i & 4095]; }
 static inline int block(int x, int y, int z) { int i = at(x, y, z); return i < 0 ? 0 : blockOf(i); }
-static inline int ticks(int b) { return b == GRASS || b == LEAVES || b == SAPLING || b == RED_MUSHROOM || b == BROWN_MUSHROOM || farm(b) || crop(b) || hot(b) || b == LIT_ORE || b == ICE || (b >= SNOW && b <= CANE); }
-static inline int inJs(int b) { return fluid(b) || plant(b) || torch(b) || panel(b) || rail(b) || wide(b) || b == ICE; }
+static inline int ticks(int b) { return b == GRASS || b == LEAVES || b == SAPLING || b == RED_MUSHROOM || b == BROWN_MUSHROOM || farm(b) || crop(b) || hot(b) || b == LIT_ORE || b == ICE || (b >= SNOW && b <= CANE) || b == PORTAL; }
+static inline int inJs(int b) { return fluid(b) || plant(b) || torch(b) || panel(b) || rail(b) || wide(b) || b == ICE || b == FIRE; }
 static u8 *extPage[SECTIONS];   // 200-214 号方块的状态，一段里有这种方块时才单独占一页
 static inline int extOf(int i) { return extPage[i >> 12][i & 4095]; }
 static inline int wideOf(int i) { int b = blockOf(i); return b < WIDE || b >= WIDE_END ? b : 512 + (b - WIDE) * 256 + extOf(i); }
@@ -879,6 +880,103 @@ static const struct { int block, size, tries, low, high, peak, hide; } VEINS[] =
   { DIAMOND_ORE, 4, 70, -144, 16, 1, 50 }, { DIAMOND_ORE, 8, 20, -64, -4, 0, 50 }, { DIAMOND_ORE, 12, 1, -144, 16, 1, 70 }, { DIAMOND_ORE, 8, 40, -144, 16, 1, 100 },
   { RED_ORE, 8, 40, -64, 15, 0, 0 }, { RED_ORE, 8, 80, -96, -32, 1, 0 } };   // 钻石从地形版本 7（caves = 2）起有，红石从 8（caves = 3）起有
 // 区块 (cx, cz) 的矿脉写进草稿。草稿的最小角是 (x0, low, z0)，n x n 格，到 high - 1 层；top 以上没有石头，不用试
+// ==== 下界（原版 noise_settings/nether.json 和下界荒地的地表规则）====
+static struct Octave base[40], extraN[3][18];   // base：0-7 主噪声，8-23 下限，24-39 上限（都是频率从高到低）
+static struct { int n; } extraSpan[3];
+static int netherOk, netherSeed;
+static void shuffle(struct Octave *o, u32 a, u32 b) {
+  struct Dice d = { blend((u32)netherSeed, a, b, 0x4E) };
+  o->x = chance(&d) * 256.0; o->y = chance(&d) * 256.0; o->z = chance(&d) * 256.0;
+  for (int j = 0; j < 256; j++) o->perm[j] = j;
+  for (int j = 0; j < 256; j++) { int s = j + pick(&d, 256 - j); u8 t = o->perm[j]; o->perm[j] = o->perm[s]; o->perm[s] = t; }
+}
+static void netherStart(int seed) {
+  static const struct { int first, n; float amp[9]; } LIST[3] = { { -8, 9, { 1, 1, 1, 1, 0, 0, 0, 0, 0.013333333f } }, { -8, 9, { 1, 1, 1, 1, 0, 0, 0, 0, 0.013333333f } }, { -6, 3, { 1, 1, 1 } } };   // 灵魂沙、沙砾、地表厚度
+  if (netherOk && netherSeed == seed) return;
+  netherOk = 1; netherSeed = seed;
+  for (int i = 0; i < 40; i++) shuffle(&base[i], 1, i);
+  for (int k = 0; k < 3; k++) {
+    int last = LIST[k].n - 1, m = 0;
+    real scale = 1.0 / 6 / (0.1 * (1 + 1.0 / (last + 1)));
+    for (int half = 0; half < 2; half++) for (int i = 0; i <= last; i++) {
+      if (LIST[k].amp[i] == 0) continue;
+      struct Octave *o = &extraN[k][m++];
+      shuffle(o, 2 + k, half * 16 + i);
+      real f = 1;
+      for (int e = LIST[k].first + i; e < 0; e++) f /= 2;
+      o->freq = half ? f * 1.0181268882175227 : f;
+      o->amp = scale * LIST[k].amp[i] * (real)(1 << last) / (real)((1 << (last + 1)) - 1) / (real)(1 << i);
+    }
+    extraSpan[k].n = m;
+  }
+}
+static real extraNoise(int k, real x, real z) { real sum = 0; for (int i = 0; i < extraSpan[k].n; i++) { const struct Octave *o = &extraN[k][i]; sum += o->amp * perlin(o, x * o->freq, 0, z * o->freq); } return sum; }
+// 老式的柏林噪声：y 方向按 step 分层，看起来有一级级的台阶
+static real smeared(const struct Octave *o, real x, real y, real z, real step, real most) {
+  x += o->x; y += o->y; z += o->z;
+  real fx = dfloor(x), fy = dfloor(y), fz = dfloor(z);
+  int X = (int)((long long)fx & 255), Y = (int)((long long)fy & 255), Z = (int)((long long)fz & 255);
+  x -= fx; y -= fy; z -= fz;
+  real t = most >= 0 && most < y ? most : y, g = y - dfloor(t / step + 1e-7) * step;
+  const u8 *p = o->perm;
+#define P(i) p[(i) & 255]
+  int a = P(X) + Y, b = P(X + 1) + Y, aa = P(a) + Z, ab = P(a + 1) + Z, ba = P(b) + Z, bb = P(b + 1) + Z;
+  real u = ease(x), v = ease(y), w = ease(z);
+  return mixd(w, mixd(v, mixd(u, slopeOf(P(aa), x, g, z), slopeOf(P(ba), x - 1, g, z)), mixd(u, slopeOf(P(ab), x, g - 1, z), slopeOf(P(bb), x - 1, g - 1, z))),
+    mixd(v, mixd(u, slopeOf(P(aa + 1), x, g, z - 1), slopeOf(P(ba + 1), x - 1, g, z - 1)), mixd(u, slopeOf(P(ab + 1), x, g - 1, z - 1), slopeOf(P(bb + 1), x - 1, g - 1, z - 1))));
+#undef P
+}
+static real blended(real x, real y, real z) {   // xz_scale 0.25，y_scale 0.375，xz_factor 80，y_factor 60，smear 8
+  real dx = x * 684.412 * 0.25, dy = y * 684.412 * 0.375, dz = z * 684.412 * 0.25, sx = dx / 80, sy = dy / 60, sz = dz / 80, step = 684.412 * 0.375 * 8, small = step / 60, n = 0, o = 1;
+  for (int i = 0; i < 8; i++, o /= 2) n += smeared(&base[i], sx * o, sy * o, sz * o, small * o, sy * o) / o;
+  real q = (n / 10 + 1) / 2, lo = 0, hi = 0;
+  o = 1;
+  for (int i = 0; i < 16; i++, o /= 2) {
+    if (q < 1) lo += smeared(&base[8 + i], dx * o, dy * o, dz * o, step * o, dy * o) / o;
+    if (q > 0) hi += smeared(&base[24 + i], dx * o, dy * o, dz * o, step * o, dy * o) / o;
+  }
+  return (q <= 0 ? lo : q >= 1 ? hi : lo + (hi - lo) * q) / 512 / 128;
+}
+// 在 area 里生成 n x n 列、0-127 层的下界：下界岩、31 层以下的熔岩海、岸边的灵魂沙和沙砾、上下的基岩
+void EXPORT(nether)(int seed, int x0, int z0, int n) {
+  static float *cells[33][33];
+  static struct Column { int x, z, ok; float v[17]; } columns[128 * 128];   // 每 4 格算一列，相邻的区块共用
+  int m = n / 4 + 1;
+  if (!netherOk || netherSeed != seed) for (int i = 0; i < 128 * 128; i++) columns[i].ok = 0;
+  netherStart(seed);
+  for (int i = 0; i < m; i++) for (int k = 0; k < m; k++) {
+    int cx = (x0 >> 2) + i, cz = (z0 >> 2) + k;
+    struct Column *c = &columns[(cz & 127) << 7 | (cx & 127)];
+    cells[i][k] = c->v;
+    if (c->ok && c->x == cx && c->z == cz) continue;
+    c->x = cx; c->z = cz; c->ok = 1;
+    for (int j = 0; j <= 16; j++) {
+      real y = j * 8, d = blended(cx * 4, y, cz * 4);
+      d = mixd(grade(y, 104, 128, 1, 0), 0.9375, d);
+      c->v[j] = mixd(grade(y, -8, 24, 0, 1), 2.5, d);
+    }
+  }
+  for (int z = 0; z < n; z++) for (int x = 0; x < n; x++) {
+    int i = x >> 2, k = z >> 2; real u = (x & 3) / 4.0, w = (z & 3) / 4.0, col[17];
+    for (int j = 0; j <= 16; j++) col[j] = mixd(w, mixd(u, cells[i][k][j], cells[i + 1][k][j]), mixd(u, cells[i][k + 1][j], cells[i + 1][k + 1][j]));
+    int wx = x0 + x, wz = z0 + z, deep = 0;
+    int known = 0, thick = 0, soul = 0, stony = 0;
+    for (int y = 127; y >= 0; y--) {
+      u8 *c = &area[(y * n + z) * n + x];
+      int solidHere = mixd((y & 7) / 8.0, col[y >> 3], col[(y >> 3) + 1]) > 0;
+      if (y == 0 || y == 127 || (y < 5 && root(wx, y, wz, (u32)seed + 7)) || (y > 122 && root(wx, 127 - y, wz, (u32)seed + 9))) { *c = BEDROCK; deep++; continue; }
+      if (!solidHere) { if (y < 32) *c = LAVA; else { *c = 0; deep = 0; } continue; }
+      deep++; *c = NETHERRACK;
+      if (y > 35 || y < 24 || deep > 12) continue;
+      if (!known) {
+        known = 1; soul = extraNoise(0, wx, wz) >= -0.012; stony = extraNoise(1, wx, wz) >= -0.012;
+        thick = (int)dfloor(extraNoise(2, wx, wz) * 2.75 + 3 + hash((u32)wx * 374761393u + (u32)wz * 668265263u + (u32)seed) * 0.25);
+      }
+      if (soul && deep <= (thick > 0 ? thick : 0) + 1 && thick > 0 && y + deep >= 30 && y + deep < 36) *c = SOUL_SAND;
+      if (deep == 1 && y >= 31 && y < 35 && stony && (y >= 32 || thick > 0) && *c != SOUL_SAND) *c = GRAVEL;
+    }
+  }
+}
 void EXPORT(veins)(int seed, int cx, int cz, int x0, int z0, int n, int low, int high, int top, int caves) {
   u32 own = (u32)cx * 0x4F9939F5u ^ (u32)cz * 0x1EF1565Bu ^ ((u32)seed ^ 0x66u) * 0x297A2D39u;
   own = (own ^ own >> 15) * 0x2C1B3C6Du; own ^= own >> 13;
@@ -916,11 +1014,11 @@ void EXPORT(take)(int n, int a, int c, int low, int high) {
 static u8 kinds[256], forms[256][6];   // 见“碰撞”
 // 200-214 号方块由几个长方体拼成，各种状态的都先列好
 struct Form { u8 n, box[9][6]; };
-static struct Form stairForm[256], doorForm[24], leverForm[256], buttonForm[256], plateForm, wireForm[81], snowForm[8], snowBody[8], cactusForm, cactusBody, caneForm, wholeForm, fenceForm[16], fenceBody[16];   // Body：碰撞用的，比看到的矮一点
+static struct Form stairForm[256], doorForm[24], leverForm[256], buttonForm[256], plateForm, wireForm[81], snowForm[8], snowBody[8], cactusForm, cactusBody, caneForm, wholeForm, portalForm[2], fenceForm[16], fenceBody[16];   // Body：碰撞用的，比看到的矮一点
 static const struct Form *formOf(int b, int e) {
   return b == SNOW ? &snowBody[e & 7] : b == CACTUS ? &cactusBody : b == CANE ? &caneForm : b == FENCE ? &fenceBody[e & 15] : stair(b) ? &stairForm[e] : b == IRON_DOOR ? &doorForm[e < 24 ? e : 0] : b == LEVER ? &leverForm[e] : b == BUTTON ? &buttonForm[e] : b < RED_TORCH ? &plateForm : b >= WIRE ? &wireForm[(((b - WIRE) << 8 | e) >> 4) % 81] : 0;
 }
-static const struct Form *lookForm(int b, int e) { return b >= CUBES ? &wholeForm : b == SNOW ? &snowForm[e & 7] : b == CACTUS ? &cactusForm : b == FENCE ? &fenceForm[e & 15] : formOf(b, e); }   // 选中框
+static const struct Form *lookForm(int b, int e) { return b == PORTAL ? &portalForm[e & 1] : b >= CUBES ? &wholeForm : b == SNOW ? &snowForm[e & 7] : b == CACTUS ? &cactusForm : b == FENCE ? &fenceForm[e & 15] : formOf(b, e); }   // 选中框
 static inline int solidAt(int x, int y, int z);
 static inline int extAt(int x, int y, int z) { int i = at(x, y, z); return i < 0 ? 0 : extOf(i); }
 int EXPORT(form_of)(int id) { const struct Form *f = id < 512 ? 0 : lookForm(WIDE + ((id - 512) >> 8), id & 255); return (int)f; }
@@ -1101,6 +1199,7 @@ static void wideShapes(void) {
     add(f, 6, 0, e & 1 ? 0 : 6, 10, t, e & 2 ? 16 : 10);
     if (e & 12) add(f, e & 4 ? 0 : 6, 0, 6, e & 8 ? 16 : 10, t, 10);
   }
+  add(&portalForm[0], 0, 0, 6, 16, 16, 10); add(&portalForm[1], 6, 0, 0, 10, 16, 16);
   add(&wholeForm, 0, 0, 0, 16, 16, 16);
   add(&cactusForm, 1, 0, 1, 15, 16, 15); add(&cactusBody, 1, 0, 1, 15, 15, 15); add(&caneForm, 2, 0, 2, 14, 16, 14);
   for (int c = 0; c < 81; c++) {
