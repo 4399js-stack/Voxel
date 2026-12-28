@@ -20,11 +20,11 @@ enum { MINY = -64, TALL = 384, SEC = 16, NY = TALL / SEC, CHUNK = 256 * TALL, SL
 //   200 圆石楼梯、201 橡木楼梯（朝向 + 倒着 4 + 形状 * 8：直、内左、内右、外左、外右）；202 铁门（和橡木门一样，0-15 下半、16-23 上半）；
 //   203 拉杆、204 石头按钮（0-3 墙上，4-7 地上，8-11 顶上，都加朝向；拉下、按下加 16）；205 石头压力板、206 橡木压力板（1 = 压下）；
 //   207 亮着、208 灭了的红石火把（0 立着，1-4 墙上；亮着发出 7 级光）；209-214 红石粉（信号 0-15 + 16 * 四边连法，北南西东各 0 不连、1 连、2 往上爬，逢三进一）
-//   215 雪（层数 - 1）、216 仙人掌、217 甘蔗（长了几次，0-15）
+//   215 雪（层数 - 1）、216 仙人掌、217 甘蔗（长了几次，0-15）、218 橡木栅栏（北 1 + 南 2 + 西 4 + 东 8 连着）：碰撞高 1.5 格
 // 121 冰（有碰撞、半透明，光穿过时减 1，网格在 JS 里画）、122 雪块、123 黏土；124 只在网格里用：上面盖着雪的草方块
 // 80-95 立着的告示牌、96-99 墙上的告示牌（朝北南西东）：没有碰撞、不挡光，流体进不来
 enum { GRASS = 1, BEDROCK = 6, SAPLING = 8, LEAVES = 15, WATER = 16, LAVA = 32, FLUID_END = 48, PLACED_LEAVES = 50, GLASS = 51,
-       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, LADDER = 126, FIRE = 120, DOOR = 166, DOOR_UP = 182, RAIL = 190, RAIL_END = 200, DIAMOND_ORE = 109, CHEST = 130, CHEST_END = 142, FARM = 142, CROP = 150, CROP_END = 158, RED_ORE = 117, LIT_ORE = 118, CAGE = 119, ICE = 121, SNOW_BLOCK = 122, CLAY = 123, SNOWY = 124, WIDE = 200, WIDE_END = 218, WIRE_END = 215, SNOW = 215, CACTUS = 216, CANE = 217, STAIR = 200, STAIR_END = 202, IRON_DOOR = 202, LEVER = 203, BUTTON = 204, PLATE = 205, RED_TORCH = 207, WIRE = 209, LIT_FURNACE = 162, FURNACE_END = 166 };
+       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, LADDER = 126, FIRE = 120, DOOR = 166, DOOR_UP = 182, RAIL = 190, RAIL_END = 200, DIAMOND_ORE = 109, CHEST = 130, CHEST_END = 142, FARM = 142, CROP = 150, CROP_END = 158, RED_ORE = 117, LIT_ORE = 118, CAGE = 119, ICE = 121, SNOW_BLOCK = 122, CLAY = 123, SNOWY = 124, WIDE = 200, WIDE_END = 219, WIRE_END = 215, SNOW = 215, CACTUS = 216, CANE = 217, FENCE = 218, STAIR = 200, STAIR_END = 202, IRON_DOOR = 202, LEVER = 203, BUTTON = 204, PLATE = 205, RED_TORCH = 207, WIRE = 209, LIT_FURNACE = 162, FURNACE_END = 166 };
 enum { CLEAN = 0, DIRTY_LIGHT = 1, DIRTY_BLOCK = 2 };   // 段状态：只有光照变了 / 方块变了（要在当帧重建）
 enum { QUEUE = 1 << 18, TOUCHED = 1 << 18, HASH = 1 << 19 };
 
@@ -914,11 +914,11 @@ void EXPORT(take)(int n, int a, int c, int low, int high) {
 static u8 kinds[256], forms[256][6];   // 见“碰撞”
 // 200-214 号方块由几个长方体拼成，各种状态的都先列好
 struct Form { u8 n, box[9][6]; };
-static struct Form stairForm[256], doorForm[24], leverForm[256], buttonForm[256], plateForm, wireForm[81], snowForm[8], snowBody[8], cactusForm, cactusBody, caneForm;   // Body：碰撞用的，比看到的矮一点
+static struct Form stairForm[256], doorForm[24], leverForm[256], buttonForm[256], plateForm, wireForm[81], snowForm[8], snowBody[8], cactusForm, cactusBody, caneForm, fenceForm[16], fenceBody[16];   // Body：碰撞用的，比看到的矮一点
 static const struct Form *formOf(int b, int e) {
-  return b == SNOW ? &snowBody[e & 7] : b == CACTUS ? &cactusBody : b == CANE ? &caneForm : stair(b) ? &stairForm[e] : b == IRON_DOOR ? &doorForm[e < 24 ? e : 0] : b == LEVER ? &leverForm[e] : b == BUTTON ? &buttonForm[e] : b < RED_TORCH ? &plateForm : b >= WIRE ? &wireForm[(((b - WIRE) << 8 | e) >> 4) % 81] : 0;
+  return b == SNOW ? &snowBody[e & 7] : b == CACTUS ? &cactusBody : b == CANE ? &caneForm : b == FENCE ? &fenceBody[e & 15] : stair(b) ? &stairForm[e] : b == IRON_DOOR ? &doorForm[e < 24 ? e : 0] : b == LEVER ? &leverForm[e] : b == BUTTON ? &buttonForm[e] : b < RED_TORCH ? &plateForm : b >= WIRE ? &wireForm[(((b - WIRE) << 8 | e) >> 4) % 81] : 0;
 }
-static const struct Form *lookForm(int b, int e) { return b == SNOW ? &snowForm[e & 7] : b == CACTUS ? &cactusForm : formOf(b, e); }   // 选中框
+static const struct Form *lookForm(int b, int e) { return b == SNOW ? &snowForm[e & 7] : b == CACTUS ? &cactusForm : b == FENCE ? &fenceForm[e & 15] : formOf(b, e); }   // 选中框
 static inline int solidAt(int x, int y, int z);
 static inline int extAt(int x, int y, int z) { int i = at(x, y, z); return i < 0 ? 0 : extOf(i); }
 int EXPORT(form_of)(int id) { const struct Form *f = id < 512 ? 0 : lookForm(WIDE + ((id - 512) >> 8), id & 255); return (int)f; }
@@ -1093,6 +1093,12 @@ static void wideShapes(void) {
   }
   add(&plateForm, 1, 0, 1, 15, 1, 15);
   for (int e = 0; e < 8; e++) { add(&snowForm[e], 0, 0, 0, 16, e * 2 + 2, 16); if (e) add(&snowBody[e], 0, 0, 0, 16, e * 2, 16); }
+  for (int e = 0; e < 16; e++) for (int k = 0; k < 2; k++) {
+    struct Form *f = k ? &fenceBody[e] : &fenceForm[e];
+    int t = k ? 24 : 16;
+    add(f, 6, 0, e & 1 ? 0 : 6, 10, t, e & 2 ? 16 : 10);
+    if (e & 12) add(f, e & 4 ? 0 : 6, 0, 6, e & 8 ? 16 : 10, t, 10);
+  }
   add(&cactusForm, 1, 0, 1, 15, 16, 15); add(&cactusBody, 1, 0, 1, 15, 15, 15); add(&caneForm, 2, 0, 2, 14, 16, 14);
   for (int c = 0; c < 81; c++) {
     struct Form *f = &wireForm[c];
@@ -1110,7 +1116,7 @@ static void shapes(void) {
   for (int b = 0; b < 256; b++) {
     u8 *f = forms[b];
     f[0] = f[1] = f[2] = 0; f[3] = f[4] = f[5] = 16;
-    int part = halved(b) || farm(b) || chest(b) || panel(b) || b == IRON_DOOR || stair(b) || b == CACTUS;
+    int part = halved(b) || farm(b) || chest(b) || panel(b) || b == IRON_DOOR || stair(b) || b == CACTUS || b == FENCE;
     kinds[b] = b == SNOW ? 2 : solid(b) ? part ? 2 : 1 : fluid(b) || b == FIRE ? 4 : 0;
     if (b == SLAB) f[4] = 8;
     if (b == SLAB_TOP) f[1] = 8;
@@ -1177,14 +1183,15 @@ static int collect(int x0, int y0, int z0, int x1, int y1, int z1) {
       for (int y = y0; y <= y1; y++) for (int z = za; z <= zb; z++) for (int x = xa; x <= xb; x++) if (!addBox(x, y, z, WHOLE)) return 0;
       continue;
     }
-    int mask = (2 << (xb & 15)) - (1 << (xa & 15)), low = y0 < MINY ? MINY : y0, high = y1 >= MINY + TALL ? MINY + TALL - 1 : y1;
+    int mask = (2 << (xb & 15)) - (1 << (xa & 15)), low = y0 - 1 < MINY ? MINY : y0 - 1, high = y1 >= MINY + TALL ? MINY + TALL - 1 : y1;
     for (int y = low; y <= high; ) {
       int k = (y - MINY) >> 4, end = MINY + k * 16 + 15 < high ? MINY + k * 16 + 15 : high;
       const struct Solid *c = solidOf(s * NY + k);
       if (c && c->any & 3) for (; y <= end; y++) for (int z = za; z <= zb; z++) {
-        int r = ((y - MINY) & 15) << 4 | (z & 15), full = c->full[r] & mask, part = c->part[r] & mask;
+        int r = ((y - MINY) & 15) << 4 | (z & 15), full = y < y0 ? 0 : c->full[r] & mask, part = c->part[r] & mask;
         for (; full; full &= full - 1) if (!addBox(cx * 16 + __builtin_ctz(full), y, z, WHOLE)) return 0;
         for (; part; part &= part - 1) { int x = __builtin_ctz(part); int id = c->page[r << 4 | x];
+          if (y < y0 && id != FENCE) continue;
           if (id < WIDE) { if (!addBox(cx * 16 + x, y, z, forms[id])) return 0; continue; }
           const struct Form *f = formOf(id, extPage[s * NY + k][r << 4 | x]);
           for (int n = 0; n < f->n; n++) if (!addBox(cx * 16 + x, y, z, f->box[n])) return 0;
@@ -1292,15 +1299,16 @@ int EXPORT(box_blocked)(double x0, double y0, double z0, double x1, double y1, d
     int s = slotOf(cx, cz), a = xa > cx * 16 ? xa : cx * 16, b = xb < cx * 16 + 15 ? xb : cx * 16 + 15, c = za > cz * 16 ? za : cz * 16, d = zb < cz * 16 + 15 ? zb : cz * 16 + 15;
     if (s < 0) { if (ya <= yb && a <= b && c <= d) return 1; continue; }
     int mask = (2 << (b & 15)) - (1 << (a & 15));
-    for (int y = ya < MINY ? MINY : ya; y <= yb && y < MINY + TALL; y++) {
+    for (int y = ya - 1 < MINY ? MINY : ya - 1; y <= yb && y < MINY + TALL; y++) {   // 下面一层只看栅栏
       const struct Solid *o = solidOf(s * NY + ((y - MINY) >> 4));
       if (!o || !(o->any & 3)) { y |= 15; continue; }
       for (int z = c; z <= d; z++) {
         int r = ((y - MINY) & 15) << 4 | (z & 15), part = o->part[r] & mask;
-        if (o->full[r] & mask) return 1;
+        if (y >= ya && o->full[r] & mask) return 1;
         for (; part; part &= part - 1) {
           int i = __builtin_ctz(part), x = cx * 16 + i;
           int id = o->page[r << 4 | i], n = 1;
+          if (y < ya && id != FENCE) continue;
           const u8 *f = forms[id];
           if (id >= WIDE) { const struct Form *g = formOf(id, extPage[o->sec][r << 4 | i]); n = g->n; f = g->box[0]; }
           for (; n--; f += 6) if (x0 + GAP < x + f[3] / 16.0 && x1 - GAP > x + f[0] / 16.0 && y0 + GAP < y + f[4] / 16.0 && y1 - GAP > y + f[1] / 16.0 && z0 + GAP < z + f[5] / 16.0 && z1 - GAP > z + f[2] / 16.0) return 1;
