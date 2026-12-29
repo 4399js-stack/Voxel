@@ -2183,6 +2183,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const pos = () => Array.from(state().subarray(0, 3));
   let prevPos = [0, 0, 0], renderPos = [0, 0, 0], acc = 0;
   let simulationClock = null, renderTarget = null, iconPending = false, renderYaw = 0;
+  let renderSnapshot=null, debugTargetLines=[];
   let sprint = false, wasForward = false, tapWindow = 0, bob = 0, prevBob = 0, bobDist = 0, prevDist = 0;
   let fovMod = 1, prevFov = 1;
   // 手部状态：main 是物品抬起高度 0..1；pitch/yaw 是略微滞后的视角（转头时手会晃）
@@ -3254,7 +3255,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   let crouch = false, flying = false, eyeNow = 1.62, eyeBefore = 1.62;
   const eyeHeight = () => crouch ? 1.27 : 1.62;
   const eye = () => { const s = state(); return [s[0], s[1] + eyeHeight(), s[2]]; };
-  const renderEye = () => [renderPos[0], renderPos[1] + eyeBefore + (eyeNow - eyeBefore) * (acc / TICK), renderPos[2]];
+  const renderEye = () => { const p=renderSnapshot; return [renderPos[0],renderPos[1]+p.eyeBefore+(p.eyeNow-p.eyeBefore)*(acc/TICK),renderPos[2]]; };
   const aim = () => wasm.raycast(...eye(), ...forward(), creative ? 5 : REACH);
 
   // 挥手：6 刻一次，过半后才能重新开始（与原版相同）
@@ -4094,8 +4095,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     return l < 1e-4 ? [0, 0, 0] : [vx / l, vy / l, vz / l];
   }
   // 碰撞箱泡在某种流体里多深（-1 = 没碰到），并把水流推力加到速度 v 上
-  function soak(lo, hi, kind, v, isPlayer) {
-    if (!(wasm.box_wet(lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]) & (kind === WATER ? 1 : 2))) return -1;
+  function soak(lo, hi, kind, v, isPlayer, knownMask = null) {
+    if (!((knownMask ?? wasm.box_wet(lo[0], lo[1], lo[2], hi[0], hi[1], hi[2])) & (kind === WATER ? 1 : 2))) return -1;
     let deep = -1, n = 0;
     const sum = [0, 0, 0], a = lo.map(c => c + 0.001), b = hi.map(c => c - 0.001);
     for (let x = Math.floor(a[0]); x < Math.ceil(b[0]); x++) for (let y = Math.floor(a[1]); y < Math.ceil(b[1]); y++) for (let z = Math.floor(a[2]); z < Math.ceil(b[2]); z++) {
@@ -4127,7 +4128,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const hits = depth => depth >= 0;
   function soakPlayer() {
     const s = state(), v = [s[12], s[3], s[13]], lo = [s[0] - 0.3, s[1], s[2] - 0.3], hi = [s[0] + 0.3, s[1] + s[14], s[2] + 0.3];
-    wet = { water: soak(lo, hi, WATER, v, true), lava: soak(lo, hi, LAVA, v, true), eyes: fluidAt([s[0], s[1] + eyeHeight(), s[2]]) };
+    const forecast=physicsHas(playerPhysicsKey,8)?takePhysicsForecast(playerPhysicsKey,8,physicsInput(lo,hi,[0,0,0])):null;
+    if(forecast)physicsStats.playerWet++;else physicsStats.playerWetFallbacks++;
+    const mask=forecast?forecast[0]:wasm.box_wet(...lo,...hi);
+    wet = { water: soak(lo, hi, WATER, v, true,mask), lava: soak(lo, hi, LAVA, v, true,mask), eyes: fluidAt([s[0], s[1] + eyeHeight(), s[2]]) };
     if (!flying) [s[12], s[3], s[13]] = v;
     vision = wet.eyes === WATER ? Math.min(600, vision + 1) : Math.max(0, vision - 10);
     if (hits(wet.water)) fallen = 0; else if (hits(wet.lava)) fallen *= 0.5;
@@ -4196,7 +4200,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     for (let a = 0; a < 3; a++) { dropLo[a] = p[a] - HALF; dropHi[a] = p[a] + HALF; }
     if (pricked(dropLo, dropHi) && (d.prick = (d.prick ?? 0) + 1) >= 5) { d.n = 0; return false; }
     const near = wasm.box_wet(dropLo[0], dropLo[1], dropLo[2], dropHi[0], dropHi[1], dropHi[2]);
-    const water = near & 1 ? soak(dropLo, dropHi, WATER, v, false) : -1, lava = near & 2 ? soak(dropLo, dropHi, LAVA, v, false) : -1;
+    const water = near & 1 ? soak(dropLo, dropHi, WATER, v, false,near) : -1, lava = near & 2 ? soak(dropLo, dropHi, LAVA, v, false,near) : -1;
     if (near & 4 && inFire(dropBox) && (d.burn = (d.burn ?? 0) + 0.4) >= 2) { d.n = 0; return false; }
     if (hits(lava) && (d.burn = (d.burn ?? 0) + 1) >= 2) { d.n = 0; return false; }
     if (water > 0.1 || lava > 0.1) {
@@ -6325,10 +6329,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
 
   // 第三人称：关节角度按原版 HumanoidModel 的公式
   function buildPlayer() {
-    const t = acc / TICK, body = prevBody + wrap(bodyYaw - prevBody) * t;
-    const amount = Math.min(1, prevLimb + (limb - prevLimb) * t), at = (prevPhase + (phase - prevPhase) * t) * 0.6662;
-    const old = age + t, swing = swingAt(t), lefty = !!opt.hand, [block, other] = lefty ? [offhand[0]?.b, inv[slot]?.b] : [inv[slot]?.b, offhand[0]?.b], swingL = !!hand.off !== lefty;
-    const headX = -pitch, headY = wrap(prevHead + wrap(headYaw - prevHead) * t - body);
+    const pose=renderSnapshot,t=acc/TICK,body=pose.prevBody+wrap(pose.bodyYaw-pose.prevBody)*t;
+    const amount=Math.min(1,pose.prevLimb+(pose.limb-pose.prevLimb)*t),at=(pose.prevPhase+(pose.phase-pose.prevPhase)*t)*0.6662;
+    const old = pose.age + t, swing = swingAt(t), lefty = !!opt.hand, [block, other] = lefty ? [offhand[0]?.b, inv[slot]?.b] : [inv[slot]?.b, offhand[0]?.b], swingL = !!hand.off !== lefty;
+    const headX = -pitch, headY = wrap(pose.prevHead + wrap(pose.headYaw - pose.prevHead) * t - body);
     const legR = { x: Math.cos(at) * 1.4 * amount, y: 0.005, z: 0.005 }, legL = { x: -Math.cos(at) * 1.4 * amount, y: -0.005, z: -0.005 };
     const armR = { x: -Math.cos(at) * amount, y: 0, z: 0, p: [...PARTS.armR.pivot] };
     const armL = { x: Math.cos(at) * amount, y: 0, z: 0, p: [...PARTS.armL.pivot] };
@@ -6352,14 +6356,14 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const swayZ = Math.cos(old * 0.09) * 0.05 + 0.05, swayX = Math.sin(old * 0.067) * 0.05;
     armR.z += swayZ; armL.z -= swayZ; armR.x += swayX; armL.x -= swayX;
 
-    const bend = crouch ? { torso: 0.5, arm: 0.4, legZ: 4, leg: 0.2, head: 4.2, body: 3.2 } : { torso: 0, arm: 0, legZ: 0, leg: 0, head: 0, body: 0 };
+    const bend = pose.crouch ? { torso: 0.5, arm: 0.4, legZ: 4, leg: 0.2, head: 4.2, body: 3.2 } : { torso: 0, arm: 0, legZ: 0, leg: 0, head: 0, body: 0 };
     armR.x += bend.arm; armL.x += bend.arm; armR.p[1] += bend.body; armL.p[1] += bend.body;
     const shift = (p, y, z = 0) => [p[0], p[1] + y, p[2] + z];
-    const root = new Pose().move(renderPos[0], renderPos[1] - (crouch ? 0.125 : 0), renderPos[2]).scale(0.9375).rotY(-body).scale(-1, -1, 1).move(0, -1.501, 0);
+    const root = new Pose().move(renderPos[0], renderPos[1] - (pose.crouch ? 0.125 : 0), renderPos[2]).scale(0.9375).rotY(-body).scale(-1, -1, 1).move(0, -1.501, 0);
     const joint = (p, r) => root.move(p[0] / 16, p[1] / 16, p[2] / 16).rotZ(r.z ?? 0).rotY(r.y ?? 0).rotX(r.x ?? 0);
-    const glow = lightAt(renderPos[0], renderPos[1] + eyeHeight(), renderPos[2]), same = p => p;
+    const glow = lightAt(renderPos[0], renderPos[1] + pose.eyeHeight, renderPos[2]), same = p => p;
     playerMesh.n = 0;
-    const lit = levelsAt(renderPos[0], renderPos[1] + eyeHeight(), renderPos[2]);
+    const lit = levelsAt(renderPos[0], renderPos[1] + pose.eyeHeight, renderPos[2]);
     const draw = (name, pose) => {
       bodyPart(playerMesh, name, pose, same, glow);
       const { uv: [, , w, h, d], min } = PARTS[name];
@@ -6374,7 +6378,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (other) {
       const held = left.rotX(-Math.PI / 2).rotY(Math.PI).move(-1 / 16, 0.125, -0.625), flat = isFlat(other);
       const p = flat ? gripped(held, other, -1) : held.move(0, 2.5 / 16, 0).rotX(75 * DEG).rotY(-45 * DEG).scale(0.375).move(-0.5, -0.5, -0.5);
-      if (flat) flatItem(flatLoose, lookOf(other, !lefty), (x, y, z) => p.at(x, y, z), levelsAt(renderPos[0], renderPos[1] + eyeHeight(), renderPos[2]));
+      if (flat) flatItem(flatLoose, lookOf(other, !lefty), (x, y, z) => p.at(x, y, z), levelsAt(renderPos[0], renderPos[1] + pose.eyeHeight, renderPos[2]));
       else if (isModel(other)) flatItem(flatLoose, other, (x, y, z) => p.at(x, y, z), lit);
       else cube(playerMesh, (x, y, z) => p.at(x, y, z), other, null, glow);
     }
@@ -6382,7 +6386,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     draw("armR", right);
     if (isFlat(block)) {
       const held = gripped(right.rotX(-Math.PI / 2).rotY(Math.PI).move(1 / 16, 0.125, -0.625), block);
-      flatItem(flatLoose, lookOf(block, lefty), (x, y, z) => held.at(x, y, z), levelsAt(renderPos[0], renderPos[1] + eyeHeight(), renderPos[2]));
+      flatItem(flatLoose, lookOf(block, lefty), (x, y, z) => held.at(x, y, z), levelsAt(renderPos[0], renderPos[1] + pose.eyeHeight, renderPos[2]));
     } else if (block) {
       const held = right.rotX(-Math.PI / 2).rotY(Math.PI).move(1 / 16, 0.125, -0.625)
         .move(0, 2.5 / 16, 0).rotX(75 * DEG).rotY(45 * DEG).scale(0.375).move(-0.5, -0.5, -0.5);
@@ -6995,8 +6999,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       if (view === 2) { f = f.map(v => -v); r = r.map(v => -v); }
     }
     // 行走镜头晃动，按原版 bobView：先平移，再绕 z、x 微转
-    const part = acc / TICK, b = opt.bob ? prevBob + (bob - prevBob) * part : 0;
-    const step = -(bobDist + (bobDist - prevDist) * part) * Math.PI;
+    const pose=renderSnapshot,part=acc/TICK,b=opt.bob?pose.prevBob+(pose.bob-pose.prevBob)*part:0;
+    const step=-(pose.bobDist+(pose.bobDist-pose.prevDist)*part)*Math.PI;
     const bobPose = tiltPose(part).move(Math.sin(step) * b * 0.5, -Math.abs(Math.cos(step) * b), 0)
       .rotZ(Math.sin(step) * b * 3 * DEG).rotX(Math.abs(Math.cos(step - 0.2) * b) * 5 * DEG);
     {
@@ -7006,7 +7010,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       e = e.map((v, k) => v - nr[k] * m[3] - nu[k] * m[7] - nb[k] * m[11]);
       r = nr; up = nu; f = nb.map(v => -v);
     }
-    const cam = e, within = fluidAt(cam), shift = opt.fovShift / 100, fov = opt.fov * (1 + (prevFov + (fovMod - prevFov) * part - 1) * shift) * (within ? 1 - 0.14285713 * shift : 1);  // 镜头在流体里时视野变窄
+    const cam = e, within = fluidAt(cam), shift = opt.fovShift / 100, fov = opt.fov * (1 + (pose.prevFov + (pose.fovMod - pose.prevFov) * part - 1) * shift) * (within ? 1 - 0.14285713 * shift : 1);  // 镜头在流体里时视野变窄
     const th = Math.tan(fov * Math.PI / 360), tw = th * canvas.width / canvas.height;
     const near = 0.05, far = Math.max(200, video.view * 24), q = far / (near - far);
     // 列主序 projection * view，深度范围 0..1
@@ -7017,7 +7021,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     m.set([cam[0] - org[0], cam[1], cam[2] - org[2], time % 5120, r[0] * tw, r[1] * tw, r[2] * tw, usePack, up[0] * th, up[1] * th, up[2] * th, 0, ...f, 0, ...(mining ? mining.cell.map((c, i) => c - org[i]) : [0, 0, 0]), mining?.progress > 0 ? Math.min(9, Math.floor(mining.progress * 10)) : -1], 16);
     {
       // 水下的雾随适应时间变亮、变远（30 秒到最好）；平原的水下视距是 96 x 0.85 格
-      const seen = Math.min(1, vision / 100) * 0.6 + Math.max(0, Math.min(1, (vision - 100) / 500)) * 0.39999998;
+      const seen = Math.min(1, pose.vision / 100) * 0.6 + Math.max(0, Math.min(1, (pose.vision - 100) / 500)) * 0.39999998;
       const deep = (landAt(cam[0], cam[2]) === SWAMP ? [35, 35, 23] : [5, 5, 51]).map(v => v / 255).map(v => v + (v / 0.2 - v) * seen);
       const [r1, g1, b1] = lightAt(...renderEye()), raw = Math.max(...levelsAt(...renderEye())) / 15;
       m.set(within === WATER ? [...deep, 1, -8, 81.6 * Math.max(0.25, seen)] : within === LAVA ? [0.6, 0.1, 0, 2, 0.25, 1] : [0, 0, 0, 0, 0, 1], 36);
@@ -7045,9 +7049,9 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
 
     // 选中框只消费逻辑刻发布的目标，不在渲染过程中修改 WASM 射线状态。
     let lineCount = 0;
-    if (renderTarget && !me.dead) {
+    if (pose.target && !pose.dead) {
       // 选中框：每条棱画成朝向镜头、线宽与原版相同（1920 宽时 2.5 像素）的细条
-      const v = [], p = renderTarget, boxes = boxesOf(wasm.get_block(...p), p[0], p[2], p[1]);
+      const v = [], p = pose.target, boxes = boxesOf(wasm.get_block(...p), p[0], p[2], p[1]);
       const width = Math.max(2.5, canvas.width / 768) * th / canvas.height;
       for (const thick of opt.outline ? [2.8, 1] : [1]) for (const [a, ...local] of edgesOf(boxes)) {
         const ends = local.map(q => q.map((x, k) => x + p[k]));
@@ -7069,10 +7073,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const dustCount = buildDust(part, cam, f);
     // 手始终用 70 度视野画，疾跑拉宽视野时不变形
     const keep = th / Math.tan(35 * DEG);
-    if (view || me.dead) flatHand.n = 0;
-    const handCount = view || me.dead ? 0 : buildHand(bobPose, v => [0, 1, 2].map(i => cam[i] + (r[i] * v[0] + up[i] * v[1]) * keep - f[i] * v[2]));
+    if (view || pose.dead) flatHand.n = 0;
+    const handCount = view || pose.dead ? 0 : buildHand(bobPose, v => [0, 1, 2].map(i => cam[i] + (r[i] * v[0] + up[i] * v[1]) * keep - f[i] * v[2]));
     buildFire(v => [0, 1, 2].map(i => cam[i] + (r[i] * v[0] + up[i] * v[1]) * keep - f[i] * v[2]));
-    const playerCount = view && !me.dead ? buildPlayer() : 0;
+    const playerCount = view && !pose.dead ? buildPlayer() : 0;
     const flatCount = plainUpload(flatLoose), flatHandCount = plainUpload(flatHand);
     const boxCount = batchUpload(boxBatch), itemPlan = itemUpload(), mobCount = plainUpload(mobMesh), maskCount = plainUpload(maskMesh), signCount = plainUpload(signMesh), shadowCount = plainUpload(shadowMesh), glowCount = plainUpload(glowMesh), fireCount = plainUpload(fireMesh);
     sortWaters(cam);
@@ -8164,8 +8168,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const wetForecast=physicsHas(m,3)?takePhysicsForecast(m,3,physicsInput(lo,hi,[0,0,0])):null;
     if(wetForecast)physicsStats.mobWet++;else physicsStats.mobWetFallbacks++;
     const near=wetForecast?wetForecast[0]:wasm.box_wet(lo[0],lo[1],lo[2],hi[0],hi[1],hi[2]);
-    m.water = near & 1 ? soak(lo, hi, WATER, v, false) : -1;
-    const lava = near & 2 ? soak(lo, hi, LAVA, v, false) : -1, wetNow = hits(m.water), hot = hits(lava);
+    m.water = near & 1 ? soak(lo, hi, WATER, v, false,near) : -1;
+    const lava = near & 2 ? soak(lo, hi, LAVA, v, false,near) : -1, wetNow = hits(m.water), hot = hits(lava);
     if (wetNow || T.flies) m.fall = 0;
     if (T.fireproof) m.fire = 0;
     else if (hot) { m.fire = 300; hurtMob(m, 4); m.fall *= 0.5; }
@@ -10031,7 +10035,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     let n = 0;
     const s = state();
     if (carts.length) { const list = extraBoxes.buffer.byteLength ? extraBoxes : new Float64Array(wasm.memory.buffer, wasm.extra_ptr(), 96); for (const c of carts) if (c.boat && !c.gone && c !== ride && n < 16 && far(c.p, [s[0], s[1], s[2]]) < 6) { const [a, b] = cartBox(c); list.set([...a, ...b], n++ * 6); } }
-    wasm.set_extras(n);
+    wasm.set_extras(n); return n;
   }
   const HULL = [[0, 3, 1, Math.PI / 2, 0, [0, 0, -14, -9, -3, 28, 16, 3]], [-15, 4, 4, 0, Math.PI * 1.5, [0, 19, -13, -7, -1, 18, 6, 2]], [15, 4, 0, 0, Math.PI / 2, [0, 27, -8, -7, -1, 16, 6, 2]], [0, 4, -9, 0, Math.PI, [0, 35, -14, -7, -1, 28, 6, 2]], [0, 4, 9, 0, 0, [0, 43, -14, -7, -1, 28, 6, 2]]];
   const maskMesh = plain();   // 只写深度，盖住船里面的水面
@@ -11038,7 +11042,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
         const [mode,input]=data.inputs[i];
         if(mode===1)out[i*4+1]=w.slide_axis(input[0],input[1],input[2],input[3],input[4],input[5],1,input[7]);
         else if(mode===2)out[i*4]=w.ray_block(input[0],input[1],input[2],input[6],input[7],input[8]);
-        else if(mode===3)out[i*4]=w.box_wet(input[0],input[1],input[2],input[3],input[4],input[5]);
+        else if(mode===3||mode===8)out[i*4]=w.box_wet(input[0],input[1],input[2],input[3],input[4],input[5]);
+        else if(mode===5||mode===6)out[i*4]=w.box_blocked(input[0],input[1],input[2],input[3],input[4],input[5]);
         else {jobs.set(input,batch.length*16);batch.push(i);}
       }
       if(batch.length)w.move_batch(batch.length);
@@ -11082,11 +11087,12 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if(!T.flies&&onLadder(...m.p)){v[0]=clamp(v[0],-0.15,0.15);v[2]=clamp(v[2],-0.15,0.15);v[1]=Math.max(v[1],-0.15);}
     return physicsInput(lo,hi,v,false,STEP,m.ground);
   }
-  const physicsStats={submitted:0,completed:0,used:0,stale:0,misses:0,fallbacks:0,copyBytes:0,workerMs:0,errors:0,mobMoves:0,mobMoveFallbacks:0,mobWet:0,mobWetFallbacks:0,mobSight:0,mobSightFallbacks:0};
+  const physicsStats={submitted:0,completed:0,used:0,stale:0,misses:0,fallbacks:0,copyBytes:0,workerMs:0,errors:0,mobMoves:0,mobMoveFallbacks:0,mobWet:0,mobWetFallbacks:0,mobSight:0,mobSightFallbacks:0,playerMoves:0,playerMoveFallbacks:0,playerFits:0,playerFitFallbacks:0,playerWet:0,playerWetFallbacks:0};
+  const playerPhysicsKey={};let lastWalkArgs=null;
   let physicsWorker=null,physicsReady=false,physicsPending=null,physicsCache=new Map(),physicsResults=new Map(),
     physicsEpoch=0,physicsId=0,physicsStarted=0,physicsMobCursor=0;
   function resetPhysicsForecast() {
-    physicsEpoch++;physicsResults.clear();physicsCache.clear();physicsMobCursor=0;
+    physicsEpoch++;physicsResults.clear();physicsCache.clear();physicsMobCursor=0;lastWalkArgs=null;
   }
   function stopPhysicsWorker() {
     physicsWorker?.terminate();physicsWorker=null;physicsReady=false;physicsPending=null;resetPhysicsForecast();physicsStats.errors++;
@@ -11119,7 +11125,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const now=performance.now();
     if(physicsWorker&&(!physicsReady&&now-physicsStarted>5000||physicsPending&&now-physicsPending.started>2000)){stopPhysicsWorker();return;}
     if(!physicsReady||physicsPending||!physicsWorker)return;
-    if(falling.length+drops.length+orbs.length+mobs.length<8)return; // 少量物体直接算更便宜。
+    const predictPlayer=!me.dead&&!ride;
+    if(!predictPlayer&&falling.length+drops.length+orbs.length+mobs.length<8)return;
     const rows=[],sections=new Map(),columns=new Map(),aliases=new Map();
     function add(object,mode,input) {
       if(rows.length>=512||sections.size>=256||performance.now()-now>3)return false;
@@ -11143,6 +11150,17 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       for(const [k,v] of newColumns)columns.set(k,v);
       for(const [k,v] of newAliases)aliases.set(k,v);
       rows.push({object,mode,input,local});return true;
+    }
+    // 玩家优先；输入发生变化时不等待 Worker，立即走同步物理。
+    if(predictPlayer){
+      const ps=state(),lo=[ps[0]-0.3,ps[1],ps[2]-0.3],hi=h=>[ps[0]+0.3,ps[1]+h,ps[2]+0.3];
+      add(playerPhysicsKey,5,physicsInput(lo,hi(1.8),[0,0,0]));
+      add(playerPhysicsKey,6,physicsInput(lo,hi(1.5),[0,0,0]));
+      add(playerPhysicsKey,8,physicsInput(lo,hi(ps[14]),[0,0,0]));
+      if(lastWalkArgs&&!lastWalkArgs[6]){
+        const prepared=preparePlayerWalk(ps,...lastWalkArgs,playerWalkEnvironment(ps));
+        add(playerPhysicsKey,7,physicsInput(lo,hi(ps[14]),prepared.v,false,STEP,prepared.ground));
+      }
     }
     // 生物和物品交替优先，避免某一类长期占满预测预算；生物本身采用轮转。
     function addMobs(){
@@ -11244,11 +11262,12 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   // 一次移动（原版 Entity.collide）：先竖直，再按水平分量较大的轴优先；挡住时试着走上台阶。lo、hi 会跟着移动。返回的数组下次还会用，要留着得复制
   const STEP = 0.6, moved = [0, 0, 0];
-  function moveBox(lo, hi, v, ground, step = STEP, forecastMob = null) {
+  function moveBox(lo, hi, v, ground, step = STEP, forecastObject = null, extras = 0) {
     putJob(0, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], v, step, ground);
-    const forecast=forecastMob&&physicsHas(forecastMob,4)?takePhysicsForecast(forecastMob,4,jobs):null;
-    if(forecast){jobs.set(forecast,11);physicsStats.mobMoves++;}
-    else{if(forecastMob)physicsStats.mobMoveFallbacks++;wasm.move_batch(1);}
+    const player=forecastObject===playerPhysicsKey,mode=player?7:4;
+    const forecast=forecastObject&&!extras&&physicsHas(forecastObject,mode)?takePhysicsForecast(forecastObject,mode,jobs):null;
+    if(forecast){jobs.set(forecast,11);if(player)physicsStats.playerMoves++;else physicsStats.mobMoves++;}
+    else{if(player)physicsStats.playerMoveFallbacks++;else if(forecastObject)physicsStats.mobMoveFallbacks++;wasm.move_batch(1);}
     for (let i = 0; i < 3; i++) { const d = jobs[11 + i]; moved[i] = d; lo[i] += d; hi[i] += d; }
     return moved;
   }
@@ -11294,7 +11313,12 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     return !(wasm.box_wet(a + GAP, b + GAP, c + GAP, p - GAP, q - GAP, r - GAP) & 3) && !wasm.box_blocked(a, b, c, p, q, r);
   }
   // 玩家以某个身高站在原地，会不会卡进方块
-  function fits(height) { const s = state(); return !wasm.box_blocked(s[0] - 0.3, s[1], s[2] - 0.3, s[0] + 0.3, s[1] + height, s[2] + 0.3); }
+  function fits(height) {
+    const s=state(),lo=[s[0]-0.3,s[1],s[2]-0.3],hi=[s[0]+0.3,s[1]+height,s[2]+0.3],mode=height===1.8?5:height===1.5?6:0;
+    const forecast=mode&&physicsHas(playerPhysicsKey,mode)?takePhysicsForecast(playerPhysicsKey,mode,physicsInput(lo,hi,[0,0,0])):null;
+    if(forecast){physicsStats.playerFits++;return !forecast[0];}
+    physicsStats.playerFitFallbacks++;return !wasm.box_blocked(...lo,...hi);
+  }
   // 按着蹲下键，或者头顶站不直时蹲着；飞行时蹲下键是下降
   function poseTick(sneak) {
     crouch = (sneak && !flying || !fits(1.8)) && fits(1.5);
@@ -11312,37 +11336,42 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     return [vx, vz];
   }
   // 一刻的移动，顺序和常数与原版 LivingEntity.travel 相同。(mx, mz) 是世界坐标下的输入，(fx, fz) 是朝向
+  // 玩家输入、速度、跳跃冷却的纯计算，预测和同步路径共用，避免两套公式漂移。
+  function playerWalkEnvironment(s) {
+    const inWater=!flying&&hits(wet.water),inLava=!flying&&hits(wet.lava),ground=s[4]>0;
+    return {flying,delay:jumpDelay,water:wet.water,lava:wet.lava,inWater,inLava,
+      slip:ground?slipAt(s[0],s[1],s[2]):0.6,ladder:!flying&&!inWater&&!inLava&&onLadder(s[0],s[1],s[2])};
+  }
+  function preparePlayerWalk(s,mx,mz,jump,sprinting,fx,fz,sneak,env) {
+    let vx=s[12],vy=s[3],vz=s[13],delay=env.delay;
+    const {flying,inWater,inLava,slip,ladder}=env,ground=s[4]>0,deep=inLava?env.lava:env.water;
+    if(flying)vy+=((jump?1:0)-(sneak?1:0))*0.15;
+    if(delay>0)delay--;
+    if(vx*vx+vz*vz<9e-6)vx=vz=0;
+    if(Math.abs(vy)<0.003)vy=0;
+    if(sneak&&inWater)vy-=0.04;
+    if(!jump||flying)delay=0;
+    else if((inWater&&deep>0||inLava)&&!(ground&&deep<=0.4))vy+=0.04;
+    else if((ground||inWater&&deep<=0.4)&&!delay){vy=0.42;delay=10;if(sprinting){vx+=fx*0.2;vz+=fz*0.2;}}
+    const drag=ground?slip*0.91:0.91,accel=ground?0.1*(sprinting?1.3:1)*0.21600002/slip**3:flying?(sprinting?0.1:0.05):sprinting?0.025999999:0.02;
+    const lift=vy,soaked=inWater||inLava;
+    vx+=mx*(soaked?0.02:accel);vz+=mz*(soaked?0.02:accel);
+    if(ladder){vx=Math.max(-0.15,Math.min(0.15,vx));vz=Math.max(-0.15,Math.min(0.15,vz));vy=Math.max(vy,-0.15);if(vy<0&&sneak)vy=0;}
+    return {v:[vx,vy,vz],delay,ground,drag,lift,soaked,inWater,inLava,ladder};
+  }
   function walk(mx, mz, jump, sprinting, fx, fz, sneak = false) {
-    const s = state();
-    let vx = s[12], vy = s[3], vz = s[13];
-    if (flying) vy += ((jump ? 1 : 0) - (sneak ? 1 : 0)) * 0.15;   // 飞行时空格上升、蹲下键下降
-    if (jumpDelay > 0) jumpDelay--;
-    if (vx * vx + vz * vz < 9e-6) vx = vz = 0;
-    if (Math.abs(vy) < 0.003) vy = 0;
-    const ground = s[4] > 0;
-    const inWater = !flying && hits(wet.water), inLava = !flying && hits(wet.lava), deep = inLava ? wet.lava : wet.water;
-    if (sneak && inWater) vy -= 0.04;   // 在水里蹲下是往下沉
-    if (!jump || flying) jumpDelay = 0;
-    else if ((inWater && deep > 0 || inLava) && !(ground && deep <= 0.4)) vy += 0.04;   // 在流体里按住跳跃是往上游
-    else if ((ground || inWater && deep <= 0.4) && !jumpDelay) {
-      vy = 0.42; jumpDelay = 10;
-      if (sprinting) { vx += fx * 0.2; vz += fz * 0.2; }
-    }
-    const slip = ground ? slipAt(s[0], s[1], s[2]) : 0.6, drag = ground ? slip * 0.91 : 0.91;
-    const accel = ground ? 0.1 * (sprinting ? 1.3 : 1) * 0.21600002 / slip ** 3 : flying ? (sprinting ? 0.1 : 0.05) : sprinting ? 0.025999999 : 0.02;
-    const lift = vy;
-    const soaked = inWater || inLava, y0 = s[1];
-    vx += mx * (soaked ? 0.02 : accel); vz += mz * (soaked ? 0.02 : accel);
-    if (!flying && !soaked && onLadder(s[0], s[1], s[2])) {   // 贴着梯子：慢慢滑下来，蹲着就停住
-      vx = clamp(vx, -0.15, 0.15); vz = clamp(vz, -0.15, 0.15); vy = Math.max(vy, -0.15); fallen = 0;
-      if (vy < 0 && sneak) vy = 0;
-    }
-    const v = [vx, vy, vz];
+    const s=state(),y0=s[1];
+    lastWalkArgs=[mx,mz,jump,sprinting,fx,fz,sneak];
+    const p=preparePlayerWalk(s,...lastWalkArgs,playerWalkEnvironment(s)),v=p.v;
+    let [vx,vy,vz]=v;
+    const {ground,drag,lift,soaked,inWater,inLava,ladder}=p;
+    jumpDelay=p.delay;if(ladder)fallen=0;
     if (sneak && !flying && vy <= 0 && (ground || fallen < 0.6 && !dropsOff(0, 0, 0.6 - fallen))) [v[0], v[2]] = holdEdge(vx, vz);
     const lo = [s[0] - 0.3, s[1], s[2] - 0.3], hi = [s[0] + 0.3, s[1] + s[14], s[2] + 0.3];
-    boatWalls();
-    const got = moveBox(lo, hi, v, ground);
-    wasm.set_extras(0);
+    const extras=boatWalls();
+    let got;
+    try{got=moveBox(lo,hi,v,ground,STEP,playerPhysicsKey,extras);}
+    finally{wasm.set_extras(0);}
     const hit = [Math.abs(got[0] - v[0]) > 1e-7, Math.abs(got[1] - v[1]) > 1e-7, Math.abs(got[2] - v[2]) > 1e-7];
     // 擦墙（夹角小于 8 度）不打断疾跑
     const len = Math.hypot(mx, mz) * Math.hypot(got[0], got[2]);
@@ -11499,9 +11528,18 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     return { reset, sync, wake, alpha, stats: () => ({ ticks, droppedMs, pendingMs: debt, running }) };
   }
   const simulationActive = () => !document.hidden && !busy && (playing || invOpen || liveScreen());
+  // 发布只读视图，渲染不再从 WASM 玩家状态数组读取连续位置。
+  function publishRenderSnapshot() {
+    renderSnapshot=Object.freeze({
+      pos:Object.freeze(pos()),prev:Object.freeze([...prevPos]),eyeBefore,eyeNow,eyeHeight:eyeHeight(),crouch,
+      boatDelta:ride?.boat&&ride.seen!==undefined?wrap(ride.prevYaw-ride.yaw):0,
+      bob,prevBob,bobDist,prevDist,fovMod,prevFov,vision,bodyYaw,prevBody,headYaw,prevHead,limb,prevLimb,phase,prevPhase,age,
+      target:renderTarget?Object.freeze([...renderTarget]):null,dead:me.dead
+    });
+  }
   function resetSimulation() {
-    renderTarget = null; iconPending = false; saveTime = 0; resetPhysicsForecast();
-    simulationClock?.reset();
+    renderTarget = null; iconPending = false; saveTime = 0; resetPhysicsForecast();debugTargetLines=[];
+    publishRenderSnapshot();simulationClock?.reset();
   }
   function simulationStep() {
     const from = performance.now();
@@ -11516,15 +11554,17 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const s = state();
     renderTarget = s[5] === 1 && !me.dead && !aimMob() && !aimCart() && !aimArt() ? [s[6], s[7], s[8]] : null;
     if (++saveTime >= Math.round(3 / TICK)) { saveTime = 0; lastPlayed = Date.now(); save(); iconPending = true; }
+    publishRenderSnapshot(); if(debugOn)publishDebugTargets();
     physicsResults.clear(); dispatchPhysicsForecast();
     tickMs += (performance.now() - from - tickMs) * 0.05;
   }
   simulationClock = makeSimulationClock({ now: () => performance.now(), active: simulationActive, step: simulationStep, period: TICK * 1000 });
   function sampleRenderPose(now) {
-    const t = simulationClock.alpha(now), s = state();
-    acc = t * TICK;
-    renderPos = prevPos.map((v, i) => v + (s[i] - v) * t);
-    renderYaw = yaw + (ride?.boat && ride.seen !== undefined ? wrap(ride.prevYaw - ride.yaw) * (1 - t) : 0);
+    const t = simulationClock.alpha(now), p = renderSnapshot;
+    acc=t*TICK;
+    renderPos=p.prev.map((v,i)=>v+(p.pos[i]-v)*t);
+    // 鼠标/触摸转向仍即时响应；船的模拟转角来自已发布的视图。
+    renderYaw=yaw+p.boatDelta*(1-t);
   }
   // 独立 Worker 发出唤醒信号，确认后才发送下一个；避免主线程阻塞时消息堆积。
   function simulationTimerWorker() {
@@ -11578,7 +11618,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const gpuName = (({ vendor, architecture, description } = {}) => description || [vendor, architecture].filter(Boolean).join(" ") || "unknown")(adapter.info);
   addEventListener("keydown", e => { if (isBind("debug", e.code) && !atTitle && !typing()) e.preventDefault(); }, true);
   addEventListener("keyup", e => { if (isBind("debug", e.code) && !atTitle && !typing()) { e.preventDefault(); toggleDebug(); } }, true);
-  function toggleDebug() { debugOn = !debugOn; debugTime = 0; if (!debugOn) for (const id of ["axes", "debugL", "debugR"]) $(id).width = $(id).height = 1; }
+  function toggleDebug() { debugOn = !debugOn; debugTime = 0; if(debugOn&&!atTitle)publishDebugTargets(); else for (const id of ["axes", "debugL", "debugR"]) $(id).width = $(id).height = 1; }
   // 方块的英文 id 和状态
   function stateOf(b, x, y, z) {
     const way = i => ["north", "south", "west", "east"][i], out = (key, ...rows) => ["minecraft:" + key, ...rows];
@@ -11622,7 +11662,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     return out(BLOCKS[b]?.key ?? String(b));
   }
   function debugLines() {
-    const s = state(), p = [s[0], s[1], s[2]], c = p.map(Math.floor), f = forward(), num = (v, n) => v.toFixed(n), eyes = eye();
+    const pose=renderSnapshot,p=pose.pos,c=p.map(Math.floor),f=forward(),num=(v,n)=>v.toFixed(n),eyes=[p[0],p[1]+pose.eyeHeight,p[2]];
     const turn = ((yaw / DEG + 180) % 360 + 540) % 360 - 180, side = Math.abs(f[0]) > Math.abs(f[2]) ? f[0] > 0 ? 3 : 2 : f[2] > 0 ? 1 : 0;
     const [sky, block] = levelsAt(...eyes), [raw, special] = localLevel(), hostile = mobs.filter(m => typeOf(m).range).length, cap = frameCap(performance.now());
     const left = ["Voxel (Minecraft Java 26.2 style)", `${fps} fps T: ${cap === Infinity ? "inf" : cap}`, `Integrated server @ ${num(tickMs, 1)}/50.0 ms`,
@@ -11635,20 +11675,24 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const heap = performance.memory, mb = v => Math.round(v / 1048576), right = [];
     if (heap) right.push(`Mem: ${Math.round(heap.usedJSHeapSize / heap.jsHeapSizeLimit * 100)}% ${mb(heap.usedJSHeapSize)}/${mb(heap.jsHeapSizeLimit)}MB`, `Allocated: ${Math.round(heap.totalJSHeapSize / heap.jsHeapSizeLimit * 100)}% ${mb(heap.totalJSHeapSize)}MB`);
     right.push(`WASM: ${mb(wasm.memory.buffer.byteLength)}MB`, "", `CPU: ${navigator.hardwareConcurrency ?? "?"}x`, "", `Display: ${canvas.width}x${canvas.height}`, gpuName, "WebGPU");
-    // 20 格内指着的方块、流体和生物。射线检测会改掉瞄准的结果，看完放回去
-    const kept = s.slice(5, 12);
-    wasm.raycast(...eyes, ...f, 20);
-    const hit = state().slice(5, 9);
-    state().set(kept, 5);
-    if (hit[0]) { const at = [...hit.subarray(1)]; right.push("", `Targeted Block: ${at.join(", ")}`, ...stateOf(blockAt(...at), ...at)); }
-    for (let d = 0; d < 20; d += 0.1) {
-      const at = eyes.map((v, i) => Math.floor(v + f[i] * d)), b = blockAt(...at);
-      if (solidId(b)) break;
-      if (isFluid(b)) { right.push("", `Targeted Fluid: ${at.join(", ")}`, ...stateOf(b)); break; }
+    right.push(...debugTargetLines);
+    return [left,right];
+  }
+  // 20 格调试射线亦在逻辑端运行；保留正式交互瞄准结果。
+  function publishDebugTargets() {
+    const eyes=eye(),f=forward(),right=[],s=state(),kept=s.slice(5,12);
+    let hit;
+    try{wasm.raycast(...eyes,...f,20);hit=state().slice(5,9);}
+    finally{state().set(kept,5);}
+    if(hit[0]){const at=[...hit.subarray(1)];right.push("",`Targeted Block: ${at.join(" ")}`,...stateOf(blockAt(...at),...at));}
+    for(let d=0;d<20;d+=0.1){
+      const at=eyes.map((v,i)=>Math.floor(v+f[i]*d)),b=blockAt(...at);
+      if(solidId(b))break;
+      if(isFluid(b)){right.push("",`Targeted Fluid: ${at.join(" ")}`,...stateOf(b));break;}
     }
-    const mob = aimMob();
-    if (mob || aimCart() || aimArt()) right.push("", "Targeted Entity", "minecraft:" + (mob?.kind ?? (aimCart() ? "minecart" : "painting")));
-    return [left, right];
+    const mob=aimMob(),cart=mob?null:aimCart(),art=mob||cart?null:aimArt();
+    if(mob||cart||art)right.push("","Targeted Entity","minecraft:"+(mob?.kind??(cart?"minecart":"painting")));
+    debugTargetLines=right;
   }
   function drawDebug(now) {
     if (!debugOn || !font || !guiPx || atTitle) return;
