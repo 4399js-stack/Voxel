@@ -11832,7 +11832,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     for (const [key, b] of edits) if (isSign(b) && !signs.has(key)) signs.set(key, { f: ["", "", "", ""], b: ["", "", "", ""] });
     if (d?.mobs) { for (const m of d.mobs) if (MOBS[m.kind]) spawnMob(m.kind, m.p, { ...m, p: [...m.p], prev: [...m.p], v: [...(m.v ?? [0, 0, 0])], prevYaw: m.yaw, head: m.yaw, prevHead: m.yaw }); }
     shots = []; fireballs = []; carts = []; ride = mobs.find(m => m.rider === "me") ?? null;
-    for (const m of mobs) if (m !== ride) { const r = mobs[m.rider]; m.rider = null; if (m.kind === "spider" && r && r !== m && !r.ride) { m.rider = r; r.ride = m; } }
+    for (const m of mobs) if (m !== ride) { const r = mobs[m.rider]; m.rider = null; if ((m.kind === "spider" || m.kind === "chicken") && r && r !== m && !r.ride) { m.rider = r; r.ride = m; } }
     for (const o of d?.carts ?? []) {
       if (!Array.isArray(o.p) || !o.p.every(Number.isFinite)) continue;
       if (o.boat) {
