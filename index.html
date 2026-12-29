@@ -1462,12 +1462,14 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const PAGE=4096,tables=[blockPage,skyPage,glowPage],n=blockPage.length,near=[];
     for(let dz=-1;dz<=1;dz++)for(let dx=-1;dx<=1;dx++){const slot=slotAt(cx+dx,cz+dz);if(slot<0)return null;near.push(slot);}
     const pageIds=new Int16Array(81).fill(-1),counts=new Uint16Array(27),updates=[],from=[];
+    const versions=[];
     let used=0;
     for(let col=0;col<9;col++)for(let d=-1;d<=1;d++) {
       const y=k+d,row=col*3+d+1;
       if(y<0||y>=NY)continue;
       const i=near[col]*NY+y;
       counts[row]=sectionCounts[i];
+      versions.push([i,sectionCounts[i],...tables.map(t=>t[i]),pageStamp[i],pageStamp[n+i],pageStamp[2*n+i]]);
       for(let p=0;p<3;p++) {
         const ptr=tables[p][i];
         if(ptr===snapshotDefaults[p])continue;
@@ -1486,10 +1488,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
     const data=from.length?new Uint8Array(takeCopyBuffer(from.length*PAGE),0,from.length*PAGE):new Uint8Array(0);
     for(let i=0;i<from.length;i++)data.set(mem.subarray(from[i],from[i]+PAGE),i*PAGE);
-    return {cx,cz,k,data,updates:Int16Array.from(updates),pageIds,counts,logicalPages:used};
+    return {cx,cz,k,data,updates:Int16Array.from(updates),pageIds,counts,logicalPages:used,versions};
   }
   // 每个 Worker 持有独立 WASM 实例与固定大小的快照区，不调用世界生成/修改接口。
-  function createSectionReplica(w) {
+  function createSectionReplica(w,wetMask) {
     const NY=24,PAGE=4096,slots=w.slot_limit();
     w.start();
     const defaults=[w.world_ptr(),w.light_ptr(),w.glow_ptr()].map(p=>new Int32Array(w.memory.buffer,p,1)[0]);
@@ -1537,7 +1539,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       w.set_look(smooth,leaves);
       const i=4*NY+k, t=performance.now(), n=w.build_section(i);
       const wasmMs=performance.now()-t;
-      return {source:new Uint32Array(w.memory.buffer,w.mesh_ptr(),n*4),graph:visibility.slice(i*6,i*6+6),wasmMs};
+      // 后台筛出所有需要 JS 特殊模型/流体网格的格子；仍由主线程读取权威光照和方块状态。
+      const wetCells=[],ptr=tables[0][i];
+      for(let j=0;j<PAGE;j++)if(wetMask[mem[ptr+j]])wetCells.push(j);
+      return {source:new Uint32Array(w.memory.buffer,w.mesh_ptr(),n*4),graph:visibility.slice(i*6,i*6+6),wasmMs,wetCells:Uint16Array.from(wetCells)};
     };
   }
   function sectionWorkerMain() {
@@ -1546,15 +1551,15 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       try {
         if(data.kind==="init") {
           const w=(await WebAssembly.instantiate(data.bytes)).instance.exports;
-          build=createSectionReplica(w);
+          build=createSectionReplica(w,data.wetMask);
           self.postMessage({kind:"ready"});return;
         }
         if(!build)throw Error("WASM worker not initialized");
         const {ticket,snapshot,smooth,leaves}=data;
-        const {source,graph,wasmMs}=build(snapshot,smooth,leaves);
+        const {source,graph,wasmMs,wetCells}=build(snapshot,smooth,leaves);
         const t=performance.now(),mesh=packTerrain(source),packMs=performance.now()-t;
         const spare=snapshot.data.buffer;   // 寄回去接着用
-        self.postMessage({kind:"result",ticket,mesh,graph,wasmMs,packMs,spare},[mesh.packed,graph.buffer,spare]);
+        self.postMessage({kind:"result",ticket,mesh,graph,wasmMs,packMs,spare,wetCells},[mesh.packed,graph.buffer,spare,wetCells.buffer]);
       } catch(err) { self.postMessage({kind:"error",message:String(err)}); }
     };
   }
@@ -1614,7 +1619,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
         w.worker.onerror=e=>{if(packingWorkers?.includes(w))stopPacking(e.message||"Worker error");};
         w.worker.onmessageerror=()=>{if(packingWorkers?.includes(w))stopPacking("Worker message error");};
         // 每个实例独立编译/初始化；不转移主线程仍需要的 WASM 字节。
-        w.worker.postMessage({kind:"init",bytes});
+        w.worker.postMessage({kind:"init",bytes,wetMask:Uint8Array.from({length:256},(_,b)=>+(b>=200||b===ICE||b===FIRE||isFluid(b)||isPlant(b)||isTorch(b)||isPanel(b)||isRail(b)))});
       }
       terrainStats.workerThreads=packingWorkers.length;
     } catch(e) { stopPacking(e.message); }
@@ -1652,7 +1657,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if(!snapshot)return 2;
     const ticket=++packSerial,smooth=video.smooth,leaves=video.leaves,originalDirty=dirty[s.i];
     if(!w.jobs++)w.started=performance.now();
-    s.packTicket=ticket;packingJobs.set(ticket,{s,neighbors,smooth,leaves});
+    const versions=snapshot.versions;delete snapshot.versions;
+    s.packTicket=ticket;packingJobs.set(ticket,{s,neighbors,smooth,leaves,versions});
     // 旧任务完成前允许 WASM 将新变化重新标脏。保守开放遮挡图，绝不因旧图错误隐藏地形。刚载入的段本来就是开放的
     dirty[s.i]=0;
     if(!s.fresh&&!s.wide){s.wide=openGraph(s.i);}
@@ -1672,7 +1678,9 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   function validPacking(job,s) {
     if(dirty[s.i]||video.smooth!==job.smooth||video.leaves!==job.leaves)return false;
-    return job.neighbors.every(([x,z,slot,epoch])=>slotAt(x,z)===slot&&pool[slot].epoch===epoch);
+    if(!job.neighbors.every(([x,z,slot,epoch])=>slotAt(x,z)===slot&&pool[slot].epoch===epoch))return false;
+    const n=blockPage.length;
+    return job.versions.every(([i,count,b,sky,glow,p0,p1,p2])=>sectionCounts[i]===count&&blockPage[i]===b&&skyPage[i]===sky&&glowPage[i]===glow&&pageStamp[i]===p0&&pageStamp[n+i]===p1&&pageStamp[2*n+i]===p2);
   }
   // ---- 上传预算：每帧能往显存里送多少字节。显卡或主线程跟不上就减，用满了还有富余就加；没用完的留一帧 ----
   // 玩家自己改动的段不受限制；水面排序最多用四分之一；一个网格放不下时分几帧送，送完之前旧的照样画着
@@ -1699,7 +1707,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const s=p.s;
     if(packingJobs.delete(p.ticket)){terrainStats.workerStale++;s.packTicket=0;if(loaded.has(pool[s.slot])){dirty[s.i]=Math.max(dirty[s.i],1);dirtyChunk[s.slot]=1;}}
   }
-  function finishMesh(ticket,job,mesh,graph,holder=null) {
+  function finishMesh(ticket,job,mesh,graph,wetCells,holder=null) {
     const s=job.s;
     packingJobs.delete(ticket);s.packTicket=0;
     if(!validPacking(job,s)) {
@@ -1709,18 +1717,20 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
     // 网格、当前流体和真实六向遮挡数据在同一次主线程提交中生效。
     closeGraph(s,graph);
-    meshFluid(s);applyTerrainMesh(s,mesh,holder);
+    meshFluid(s,wetCells);applyTerrainMesh(s,mesh,holder);
     terrainStats.workerCompleted++;
   }
   function pumpParts() {
     while(parts.length) {
-      const p=parts[0],size=p.mesh.packed.byteLength,n=Math.min(size-p.at,Math.max(0,uploadRoom())&~3);
+      const p=parts[0];
+      if(!validPacking(p.job,p.s)){dropPart(p);continue;}
+      const size=p.mesh.packed.byteLength,n=Math.min(size-p.at,Math.max(0,uploadRoom())&~3);
       if(n<=0){uploads.starved=true;return;}
       device.queue.writeBuffer(p.holder.buf,p.holder.alloc.offset+p.at,p.mesh.packed,p.at,n);
       p.at+=n;terrainStats.uploadedThisFrame+=n;
       if(p.at<size)continue;
       parts.shift();p.s.part=null;
-      finishMesh(p.ticket,p.job,p.mesh,p.graph,p.holder);
+      finishMesh(p.ticket,p.job,p.mesh,p.graph,p.wetCells,p.holder);
     }
   }
   // 收下做好的网格：看得见的先，再由近到远
@@ -1733,22 +1743,24 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
         const s=packingJobs.get(readyMeshes[i].ticket)?.s,r=s?s.dist+(s.seen?0:1e9):-1;
         if(r<=rank){rank=r;best=i;}
       }
-      const {ticket,mesh,graph}=readyMeshes[best],job=packingJobs.get(ticket);
+      const {ticket,mesh,graph,wetCells}=readyMeshes[best],job=packingJobs.get(ticket);
       if(!job||job.s.packTicket!==ticket){readyMeshes.splice(best,1);continue;}
       const s=job.s,size=mesh.packed.byteLength,room=uploadRoom();
+      // 已过期的大网格先丢弃，不能卡住整个上传队列。
+      if(!validPacking(job,s)){readyMeshes.splice(best,1);finishMesh(ticket,job,mesh,graph,wetCells);continue;}
       if(size>room) {
         uploads.starved=true;
-        if(room<32768||parts.length>=4||!validPacking(job,s))return false;
+        if(room<32768||parts.length>=4)return false;
         // 放不下：先占好地方，这一帧送一部分
         readyMeshes.splice(best,1);
         const holder={x:s.x,y:s.y,z:s.z,slot:s.slot,i:s.i,alloc:null,buf:null,cap:0};
         fitBuffer(holder,size);
-        holder.part=s.part={s,ticket,job,mesh,graph,holder,at:0};
+        holder.part=s.part={s,ticket,job,mesh,graph,wetCells,holder,at:0};
         parts.push(s.part);terrainStats.splitUploads++;
         pumpParts();return false;
       }
       readyMeshes.splice(best,1);first=false;
-      finishMesh(ticket,job,mesh,graph);
+      finishMesh(ticket,job,mesh,graph,wetCells);
     }
     terrainStats.workerJobs=packingJobs.size;
     return readyMeshes.length>0;
@@ -6698,10 +6710,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const sky = skyAtCell(i);
     return sky === 255 ? [0, 0] : [sky, glowAtCell(i)];
   };
-  Object.assign(terrainStats,{waterSortBytes:0,waterSortBytesOriginal:0,waterSorts:0,waterOrderChecks:0,waterSortSkipped:0,waterRadiusHits:0,waterDeferred:0,waterIndexBytes:0,frustumEntityCulled:0,occlusionEntityCulled:0,fogCulled:0,uploadedThisFrame:0,uploadBudget:0,rebuildsThisFrame:0});
+  Object.assign(terrainStats,{wetWorkerScans:0,wetSkippedCells:0,waterSortBytes:0,waterSortBytesOriginal:0,waterSorts:0,waterOrderChecks:0,waterSortSkipped:0,waterRadiusHits:0,waterDeferred:0,waterIndexBytes:0,frustumEntityCulled:0,occlusionEntityCulled:0,fogCulled:0,uploadedThisFrame:0,uploadBudget:0,rebuildsThisFrame:0});
   function releaseWater(o) {
     if (o.indexBuf) { o.indexBuf.destroy(); terrainStats.waterIndexBytes-=o.indexCap; }
-    Object.assign(o,{indexBuf:null,indexCap:0,indexType:null,indices:null,centers:null,order:null,depths:null,sorted:"",sortCam:null,sortRadius2:0});
+    Object.assign(o,{indexBuf:null,indexCap:0,indexType:null,indices:null,centers:null,order:null,depths:null,sorted:"",sortCam:null,sortRadius2:0,waterJob:null,waterResult:null});
   }
   function prepareWater(o, water) {
     if (!water.n) { releaseWater(o); return; }
@@ -6726,19 +6738,23 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       for(let k=0;k<6&&o.flat;k++)o.flat=f[i*36+k*6+1]===f[1];
       for(let k=0;k<3;k++) o.centers[i*3+k]=(f[i*36+k]+f[i*36+12+k])*0.5+o.org[k];
     }
-    o.sorted="";o.sortCam=null;o.sortRadius2=0;
+    o.sorted="";o.sortCam=null;o.sortRadius2=0;o.waterJob=null;o.waterResult=null;
     device.queue.writeBuffer(o.buf,o.lava*24,water.data,0,count*24);
     terrainStats.uploadedThisFrame+=count*24;
   }
-  function meshFluid(s) {
+  function meshFluid(s,cells=null) {
     const o = s.wet;
     for (const m of wetMesh) m.n = 0;
     if (!loose[s.i] && !o.buf) return;
     o.org = [Math.floor(s.x / PERIOD) * PERIOD, 0, Math.floor(s.z / PERIOD) * PERIOD];
     const keep = [...org];
     org.splice(0, 3, ...o.org);
-    for (let y = s.y; y < s.y + SEC; y++) for (let z = s.z; z < s.z + SEC; z++) for (let x = s.x, i = blockPage[s.i] + (y - s.y << 8 | (z & 15) << 4); x < s.x + SEC; x++, i++)
-      if (mem[i] >= 200) wideCell(x, y, z, wideAt(s.i, i - blockPage[s.i])); else if (mem[i] === ICE) iceCell(x, y, z); else if (mem[i] === FIRE) fireCell(x, y, z); else if (isFluid(mem[i])) fluidCell(x, y, z, mem[i]); else if (isPlant(mem[i])) plantCell(x, y, z, mem[i]); else if (isTorch(mem[i])) torchCell(x, y, z, mem[i]); else if (isPanel(mem[i]) || isRail(mem[i])) boardCell(x, y, z, mem[i]);
+    const visit=(x,y,z,i)=>{ if (mem[i] >= 200) wideCell(x, y, z, wideAt(s.i, i - blockPage[s.i])); else if (mem[i] === ICE) iceCell(x, y, z); else if (mem[i] === FIRE) fireCell(x, y, z); else if (isFluid(mem[i])) fluidCell(x, y, z, mem[i]); else if (isPlant(mem[i])) plantCell(x, y, z, mem[i]); else if (isTorch(mem[i])) torchCell(x, y, z, mem[i]); else if (isPanel(mem[i]) || isRail(mem[i])) boardCell(x, y, z, mem[i]); };
+    const base=blockPage[s.i];
+    if(cells instanceof Uint16Array) {
+      for(const j of cells)visit(s.x+(j&15),s.y+(j>>8),s.z+(j>>4&15),base+j);
+      terrainStats.wetWorkerScans++;terrainStats.wetSkippedCells+=4096-cells.length;
+    } else for(let j=0;j<4096;j++)visit(s.x+(j&15),s.y+(j>>8),s.z+(j>>4&15),base+j);
     org.splice(0, 3, ...keep);
     const [lava, water, plants] = wetMesh;
     o.lava = lava.n; o.water = water.n; o.plants = plants.n; o.sorted = "";
@@ -6861,6 +6877,73 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
     return lo<hi?[lo*6,hi*6]:null;
   }
+  // 远处复杂水面使用低优先级排序 Worker，首帧及近处始终即时排序。
+  function computeWaterOrder(centers,cam){
+    const n=centers.length/3,keys=new Float64Array(n),out=new Uint32Array(n);
+    for(let i=0,p=0;i<n;i++,p+=3){
+      const x=centers[p]-cam[0],y=centers[p+1]-cam[1],z=centers[p+2]-cam[2];
+      keys[i]=i-Math.round((x*x+y*y+z*z)*64)*32768;
+    }
+    keys.sort();
+    for(let i=0;i<n;i++)out[i]=keys[i]-Math.floor(keys[i]/32768)*32768;
+    return out;
+  }
+  function waterWorkerMain(){
+    self.onmessage=({data})=>{
+      const from=performance.now(),order=computeWaterOrder(data.centers,data.cam);
+      self.postMessage({id:data.id,order,ms:performance.now()-from},[order.buffer]);
+    };
+  }
+  const waterWorkerStats={submitted:0,completed:0,used:0,stale:0,errors:0,workerMs:0,bytes:0};
+  let waterWorker=null,waterJob=null,waterJobId=0;
+  function stopWaterWorker(){
+    if(waterJob?.o.waterJob===waterJob)waterJob.o.waterJob=null;
+    waterJob=null;waterWorker?.terminate();waterWorker=null;waterWorkerStats.errors++;
+  }
+  function startWaterWorker(){
+    if(typeof Worker==="undefined"||(navigator.hardwareConcurrency||4)<4)return;
+    let url;
+    try{
+      url=URL.createObjectURL(new Blob([computeWaterOrder.toString()+"\n"+waterWorkerMain.toString()+"\nwaterWorkerMain();"],{type:"text/javascript"}));
+      const w=waterWorker=new Worker(url);
+      w.onmessage=({data})=>{
+        if(w!==waterWorker||!waterJob||waterJob.id!==data.id)return;
+        const job=waterJob;waterJob=null;
+        if(job.o.waterJob===job)job.o.waterJob=null;
+        waterWorkerStats.completed++;waterWorkerStats.workerMs+=data.ms;
+        if(job.o.centers!==job.centers){waterWorkerStats.stale++;return;}
+        if(!(data.order instanceof Uint32Array)||data.order.length!==job.centers.length/3){stopWaterWorker();return;}
+        job.o.waterResult={centers:job.centers,order:data.order};
+      };
+      w.onerror=w.onmessageerror=()=>{if(w===waterWorker)stopWaterWorker();};
+    }catch{stopWaterWorker();}finally{if(url)URL.revokeObjectURL(url);}
+  }
+  function askWater(o,cam){
+    if(waterJob&&performance.now()-waterJob.sent>1000)stopWaterWorker();
+    if(!waterWorker||waterJob)return false;
+    const centers=o.centers.slice();
+    const job=waterJob={o,centers:o.centers,id:++waterJobId,sent:performance.now()};
+    o.waterJob=job;
+    try{waterWorker.postMessage({id:job.id,centers,cam:cam.slice()},[centers.buffer]);waterWorkerStats.submitted++;waterWorkerStats.bytes+=job.centers.byteLength;return true;}
+    catch{stopWaterWorker();return false;}
+  }
+  // 结果一定要按当前镜头重新验证；通过后只上传实际变化的索引范围。
+  function useWaterOrder(o){
+    const result=o.waterResult;o.waterResult=null;
+    if(!result||result.centers!==o.centers)return undefined;
+    const order=result.order,{depths,indices}=o,n=order.length;
+    for(let i=0;i<n;i++)if(order[i]>=n||i&&depths[order[i-1]]<depths[order[i]]){waterWorkerStats.stale++;return undefined;}
+    let lo=n,hi=0;
+    for(let i=0;i<n;i++){
+      const start=order[i]*6,at=i*6;
+      o.order[i]=order[i];
+      if(indices[at]===start)continue;
+      lo=Math.min(lo,i);hi=i+1;
+      for(let k=0;k<6;k++)indices[at+k]=start+k;
+    }
+    waterWorkerStats.used++;
+    return lo<hi?[lo*6,hi*6]:null;
+  }
   function sortWater(s, cam) {
     const o=s.wet;
     if(!o.indexBuf||o.flat&&o.sortCam)return false;   // 所有水面都在同一个平面上，谁先画都一样
@@ -6868,15 +6951,20 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       const x=cam[0]-o.sortCam[0],y=cam[1]-o.sortCam[1],z=cam[2]-o.sortCam[2],d2=x*x+y*y+z*z;
       if(d2===0||d2<o.sortRadius2) {terrainStats.waterRadiusHits++;return false;}
     }
+    if(o.sortCam&&s.dist>=2304&&o.order.length>=256&&!o.waterResult){
+      if(o.waterJob&&performance.now()-o.waterJob.sent<100)return false;
+      if(!o.waterJob&&askWater(o,cam))return false;
+    }
     waterDepths(o,cam);
     terrainStats.waterOrderChecks++;
     if(o.sortCam) {
       const {order,depths}=o;
       let valid=true;
       for(let i=1;i<order.length;i++)if(depths[order[i-1]]<depths[order[i]]){valid=false;break;}
-      if(valid){rememberWaterOrder(o,cam);terrainStats.waterSortSkipped++;return false;}
+      if(valid){o.waterResult=null;rememberWaterOrder(o,cam);terrainStats.waterSortSkipped++;return false;}
     }
-    const range=sortWaterIndices(o,cam,true);
+    let range=useWaterOrder(o);
+    if(range===undefined)range=sortWaterIndices(o,cam,true);
     rememberWaterOrder(o,cam);
     terrainStats.waterSorts++;terrainStats.waterSortBytesOriginal+=o.water*24;
     if(range) {
@@ -6889,6 +6977,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   // 先排近处的水面，远处的轮流来；一帧里排得太多时留到下一帧（没排过的一定要排）
   let waterTurn=0;
   function sortWaters(cam) {
+    if(waterJob&&performance.now()-waterJob.sent>1000)stopWaterWorker();
     const start=performance.now(),most=Math.max(65536,terrainStats.uploadBudget>>2);
     let full=false,near=0;
     const one=s=>{
@@ -12381,10 +12470,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   let data = null;
   try { data = JSON.parse(localStorage.getItem(SAVE_KEY)); } catch {}
   if (!data) try { const id = localStorage.getItem(ID_KEY); if (id) data = await worldStore(s => s.get(id)) ?? null; } catch {}
-  startGrowing(); startCulling(); startPathWorkers(); startPhysicsWorker(); startRenderIndex(); startSaveWorker();
+  startGrowing(); startCulling(); startPathWorkers(); startPhysicsWorker(); startRenderIndex(); startSaveWorker(); startWaterWorker();
   try { newWorld(data); } catch { newWorld(); }
   addEventListener("pagehide", save);
-  window.__game = { get logicStats() { return {...logicStats, workers:pathWorkers.length, ready:pathWorkers.filter(w=>w.ready).length, queued:pathQueue.size, busy:pathWorkers.filter(w=>w.job).length}; }, get terrainStats() { return {...terrainStats, regions:regions.size, growing:growing.size, uploadRate:uploads.rate, frameCpuMs:lastCpuFrame, workBudgetMs:frameHeadroom}; }, wasm, walk, state, get drops() { return drops; }, get mining() { return mining; }, get fov() { return opt.fov * fovMod; }, hand, get physicsStats() { return {...physicsStats,ready:physicsReady,pending:physicsPending?.rows.length??0,cached:[...physicsResults.values()].reduce((n,m)=>n+m.size,0)}; }, get simulationStats() { return { ...simulationClock.stats(), driver: simulationDriver, targetTPS: 1 / TICK }; }, get renderIndexStats() { return {...renderIndexStats,online:!!renderIndexWorker,pending:!!renderIndexJob}; }, get saveStats() { return {...saveStats,online:!!saveWorker,pending:!!pendingSave}; }, step: n => { while (n--) simulationStep(); simulationClock.reset(); sampleRenderPose(performance.now() + TICK * 1000); }, get tileSize() { return tiles.width; }, openInv, closeInv, drawInv, BLOCKS, TABS, get carried() { return carried; }, get creative() { return creative; }, set creative(v) { creative = v; }, get tab() { return tab; }, get store() { return store; }, items, pickBlock, get sprinting() { return sprint; }, place, get inv() { return inv; }, look: (y, p) => { yaw = y; pitch = p; }, view: v => { view = v; }, get bodyYaw() { return bodyYaw; } };
+  window.__game = { get logicStats() { return {...logicStats, workers:pathWorkers.length, ready:pathWorkers.filter(w=>w.ready).length, queued:pathQueue.size, busy:pathWorkers.filter(w=>w.job).length}; }, get terrainStats() { return {...terrainStats, regions:regions.size, growing:growing.size, uploadRate:uploads.rate, frameCpuMs:lastCpuFrame, workBudgetMs:frameHeadroom}; }, wasm, walk, state, get drops() { return drops; }, get mining() { return mining; }, get fov() { return opt.fov * fovMod; }, hand, get physicsStats() { return {...physicsStats,ready:physicsReady,pending:physicsPending?.rows.length??0,cached:[...physicsResults.values()].reduce((n,m)=>n+m.size,0)}; }, get simulationStats() { return { ...simulationClock.stats(), driver: simulationDriver, targetTPS: 1 / TICK }; }, get renderIndexStats() { return {...renderIndexStats,online:!!renderIndexWorker,pending:!!renderIndexJob}; }, get saveStats() { return {...saveStats,online:!!saveWorker,pending:!!pendingSave}; }, get waterWorkerStats() { return {...waterWorkerStats,online:!!waterWorker,pending:!!waterJob}; }, step: n => { while (n--) simulationStep(); simulationClock.reset(); sampleRenderPose(performance.now() + TICK * 1000); }, get tileSize() { return tiles.width; }, openInv, closeInv, drawInv, BLOCKS, TABS, get carried() { return carried; }, get creative() { return creative; }, set creative(v) { creative = v; }, get tab() { return tab; }, get store() { return store; }, items, pickBlock, get sprinting() { return sprint; }, place, get inv() { return inv; }, look: (y, p) => { yaw = y; pitch = p; }, view: v => { view = v; }, get bodyYaw() { return bodyYaw; } };
   $("msg").textContent = "";
   openScreen("title");
   getPackingWorkers();
