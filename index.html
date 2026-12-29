@@ -7694,7 +7694,12 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   // 线段碰到第一个有碰撞的方块时的 t，没有是 null
   function rayBlock(o, d) { const t = wasm.ray_block(o[0], o[1], o[2], d[0], d[1], d[2]); return t < 0 ? null : t; }
   const clear = (a, b) => wasm.ray_block(a[0], a[1], a[2], b[0] - a[0], b[1] - a[1], b[2] - a[2]) < 0;
-  const seesMe = m => { const s = state(), y = m.p[1] + typeOf(m).eye; return wasm.ray_block(m.p[0], y, m.p[2], s[0] - m.p[0], s[1] + eyeHeight() - y, s[2] - m.p[2]) < 0; };
+  function seesMe(m) {
+    const s=state(),y=m.p[1]+typeOf(m).eye,x=m.p[0],z=m.p[2],dx=s[0]-x,dy=s[1]+eyeHeight()-y,dz=s[2]-z;
+    const forecast=physicsHas(m,2)?takePhysicsForecast(m,2,physicsInput([x,y,z],[x,y,z],[dx,dy,dz])):null;
+    if(forecast){physicsStats.mobSight++;return forecast[0]<0;}
+    physicsStats.mobSightFallbacks++;return wasm.ray_block(x,y,z,dx,dy,dz)<0;
+  }
   const mobEye = m => [m.p[0], m.p[1] + typeOf(m).eye, m.p[2]];
   const myEye = () => { const s = state(); return [s[0], s[1] + eyeHeight(), s[2]]; };
 
@@ -8132,6 +8137,17 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
     return move;
   }
+  // 纯运动准备函数：权威逻辑与下一刻预测使用完全相同的浮点运算顺序。
+  function driveMob(v,move,yaw,baseSpeed,ground,soaked,slip,wetJump) {
+    for(let i=0;i<3;i++)if(Math.abs(v[i])<0.003)v[i]=0;
+    const speed=baseSpeed*(move?.speed??0),sin=Math.sin(yaw),cos=Math.cos(yaw);
+    if(soaked){if(wetJump)v[1]+=0.04;}
+    else if(move?.jump&&ground)v[1]=0.42;
+    if(move){
+      const push=(soaked||!ground?0.02:speed*(slip===0.6?1:0.21600002/slip**3))*0.98*(move.right?1:speed),a=move.ahead*push,r=move.right*push;
+      v[0]+=sin*a+cos*r;v[2]+=-cos*a+sin*r;
+    }
+  }
   const mobLo = [0, 0, 0], mobHi = [0, 0, 0], mobNow = [mobLo, mobHi];   // 正在算的这一只的碰撞箱
   function mobTick(m) {
     if (!m.dying && isAnimal(m)) ageAnimal(m);
@@ -8145,7 +8161,9 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (m.swing > 0) m.swing--;
     const lo = mobLo, hi = mobHi, half = T.w / 2;
     lo[0] = m.p[0] - half; lo[1] = m.p[1]; lo[2] = m.p[2] - half; hi[0] = m.p[0] + half; hi[1] = m.p[1] + T.h; hi[2] = m.p[2] + half;
-    const near = wasm.box_wet(lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
+    const wetForecast=physicsHas(m,3)?takePhysicsForecast(m,3,physicsInput(lo,hi,[0,0,0])):null;
+    if(wetForecast)physicsStats.mobWet++;else physicsStats.mobWetFallbacks++;
+    const near=wetForecast?wetForecast[0]:wasm.box_wet(lo[0],lo[1],lo[2],hi[0],hi[1],hi[2]);
     m.water = near & 1 ? soak(lo, hi, WATER, v, false) : -1;
     const lava = near & 2 ? soak(lo, hi, LAVA, v, false) : -1, wetNow = hits(m.water), hot = hits(lava);
     if (wetNow || T.flies) m.fall = 0;
@@ -8168,18 +8186,13 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
         else if (gap > 128 || m.idle > 600 && rnd(800) === 0) { m.gone = true; return; }
       }
     }
-    for (let i = 0; i < 3; i++) if (Math.abs(v[i]) < 0.003) v[i] = 0;
-    const speed = T.speed * (move?.speed ?? 0), sin = Math.sin(m.yaw), cos = Math.cos(m.yaw), soaked = wetNow || hot, slip = m.ground ? slipAt(...m.p) : 0.6;
+    const soaked=wetNow||hot,slip=m.ground?slipAt(...m.p):0.6;
     const floats = !T.flies && m.kind !== "zombie" && m.kind !== "skeleton" && m.kind !== "zombified_piglin";   // 僵尸和骷髅会沉到水底
-    if (soaked) { if (floats && Math.max(m.water, lava) > 0.4 && Math.random() < 0.8 || move?.jump) v[1] += 0.04; }
-    else if (move?.jump && m.ground) v[1] = 0.42;
-    if (move) {
-      const push = (soaked || !m.ground ? 0.02 : speed * (slip === 0.6 ? 1 : 0.21600002 / slip ** 3)) * 0.98 * (move.right ? 1 : speed), a = move.ahead * push, r = move.right * push;
-      v[0] += sin * a + cos * r; v[2] += -cos * a + sin * r;
-    }
+    const wetJump=soaked&&(floats&&Math.max(m.water,lava)>0.4&&Math.random()<0.8||move?.jump);
+    driveMob(v,move,m.yaw,T.speed,m.ground,soaked,slip,wetJump);
     if (m.ride) { m.limb += -m.limb * 0.4; m.ground = true; m.fall = 0; return; }   // 坐在矿车里，位置由矿车决定
     if (!soaked && !T.flies && onLadder(...m.p)) { v[0] = clamp(v[0], -0.15, 0.15); v[2] = clamp(v[2], -0.15, 0.15); v[1] = Math.max(v[1], -0.15); m.fall = 0; }
-    const got = moveBox(lo, hi, v, m.ground);
+    const got = moveBox(lo, hi, v, m.ground, STEP, m);
     for (let i = 0; i < 3; i++) m.p[i] += got[i];
     const hitX = Math.abs(got[0] - v[0]) > 1e-7, hitY = Math.abs(got[1] - v[1]) > 1e-7, hitZ = Math.abs(got[2] - v[2]) > 1e-7, ground = m.ground;
     m.ground = hitY && v[1] < 0;
@@ -11024,6 +11037,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       for(let i=0;i<data.inputs.length;i++) {
         const [mode,input]=data.inputs[i];
         if(mode===1)out[i*4+1]=w.slide_axis(input[0],input[1],input[2],input[3],input[4],input[5],1,input[7]);
+        else if(mode===2)out[i*4]=w.ray_block(input[0],input[1],input[2],input[6],input[7],input[8]);
+        else if(mode===3)out[i*4]=w.box_wet(input[0],input[1],input[2],input[3],input[4],input[5]);
         else {jobs.set(input,batch.length*16);batch.push(i);}
       }
       if(batch.length)w.move_batch(batch.length);
@@ -11047,19 +11062,31 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const lo=[],hi=[];
     for(let i=0;i<3;i++){
       lo[i]=Math.floor(input[i]+Math.min(0,input[i+6])-1e-5)-(i===1?1:0);
-      hi[i]=Math.floor(input[i+3]+Math.max(0,input[i+6])+1e-5);
+      hi[i]=Math.floor(input[i+3]+Math.max(0,input[i+6],i===1?input[9]:0)+1e-5);
       if(!Number.isSafeInteger(lo[i])||!Number.isSafeInteger(hi[i])||lo[i]<-2147483000||hi[i]>2147483000||hi[i]-lo[i]>32)return null;
     }
     return [lo,hi];
   }
-  function physicsInput(lo,hi,v,buried=false) {
-    return [lo[0],lo[1],lo[2],hi[0],hi[1],hi[2],v[0],v[1],v[2],0,0,0,0,0,0,buried?1:0];
+  function physicsInput(lo,hi,v,buried=false,step=0,ground=false) {
+    return [lo[0],lo[1],lo[2],hi[0],hi[1],hi[2],v[0],v[1],v[2],step,ground?1:0,0,0,0,0,buried?1:0];
   }
-  const physicsStats={submitted:0,completed:0,used:0,stale:0,misses:0,fallbacks:0,copyBytes:0,workerMs:0,errors:0};
+  // 预测常规陆地行走及待机移动；随机决策、受击、流体和路径切换产生的不同输入由权威端直接计算。
+  function predictMobMotion(m,T,lo,hi) {
+    const v=[...m.v];let move=null,yaw=m.yaw;
+    if(!m.dying&&m.path?.length){
+      const next=m.path[0],dx=next[0]-m.p[0],dz=next[2]-m.p[2];
+      yaw=turnTo(yaw,heading(m.p,next),90*DEG);
+      move={ahead:1,right:0,speed:m.pace,jump:next[1]>m.p[1]+0.6&&Math.hypot(dx,dz)<Math.max(1.2,T.w)};
+    }
+    driveMob(v,move,yaw,T.speed,m.ground,false,m.ground?slipAt(...m.p):0.6,false);
+    if(!T.flies&&onLadder(...m.p)){v[0]=clamp(v[0],-0.15,0.15);v[2]=clamp(v[2],-0.15,0.15);v[1]=Math.max(v[1],-0.15);}
+    return physicsInput(lo,hi,v,false,STEP,m.ground);
+  }
+  const physicsStats={submitted:0,completed:0,used:0,stale:0,misses:0,fallbacks:0,copyBytes:0,workerMs:0,errors:0,mobMoves:0,mobMoveFallbacks:0,mobWet:0,mobWetFallbacks:0,mobSight:0,mobSightFallbacks:0};
   let physicsWorker=null,physicsReady=false,physicsPending=null,physicsCache=new Map(),physicsResults=new Map(),
-    physicsEpoch=0,physicsId=0,physicsStarted=0;
+    physicsEpoch=0,physicsId=0,physicsStarted=0,physicsMobCursor=0;
   function resetPhysicsForecast() {
-    physicsEpoch++;physicsResults.clear();physicsCache.clear();
+    physicsEpoch++;physicsResults.clear();physicsCache.clear();physicsMobCursor=0;
   }
   function stopPhysicsWorker() {
     physicsWorker?.terminate();physicsWorker=null;physicsReady=false;physicsPending=null;resetPhysicsForecast();physicsStats.errors++;
@@ -11078,7 +11105,11 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
         physicsPending=null;physicsStats.workerMs+=data.ms;physicsStats.completed+=pending.rows.length;
         if(data.epoch!==physicsEpoch||pending.target<=clock){physicsStats.stale+=pending.rows.length;return;}
         physicsResults.clear();
-        for(let i=0;i<pending.rows.length;i++){const row=pending.rows[i];physicsResults.set(row.object,{...row,target:pending.target,epoch:data.epoch,out:data.out.subarray(i*4,i*4+4)});}
+        for(let i=0;i<pending.rows.length;i++){
+          const row=pending.rows[i];let modes=physicsResults.get(row.object);
+          if(!modes)physicsResults.set(row.object,modes=new Map());
+          modes.set(row.mode,{...row,target:pending.target,epoch:data.epoch,out:data.out.subarray(i*4,i*4+4)});
+        }
       };
       worker.onerror=worker.onmessageerror=()=>{if(physicsWorker===worker)stopPhysicsWorker();};
       worker.postMessage({kind:"init",bytes});
@@ -11088,7 +11119,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const now=performance.now();
     if(physicsWorker&&(!physicsReady&&now-physicsStarted>5000||physicsPending&&now-physicsPending.started>2000)){stopPhysicsWorker();return;}
     if(!physicsReady||physicsPending||!physicsWorker)return;
-    if(falling.length+drops.length+orbs.length<8)return; // 少量物体直接算更便宜。
+    if(falling.length+drops.length+orbs.length+mobs.length<8)return; // 少量物体直接算更便宜。
     const rows=[],sections=new Map(),columns=new Map(),aliases=new Map();
     function add(object,mode,input) {
       if(rows.length>=512||sections.size>=256||performance.now()-now>3)return false;
@@ -11113,6 +11144,23 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       for(const [k,v] of newAliases)aliases.set(k,v);
       rows.push({object,mode,input,local});return true;
     }
+    // 生物和物品交替优先，避免某一类长期占满预测预算；生物本身采用轮转。
+    function addMobs(){
+      const count=mobs.length,begin=rows.length,player=state(),px=player[0],py=player[1],pz=player[2],eyeY=py+eyeHeight();
+      for(let n=0;n<count&&rows.length-begin<256;n++){
+        if(performance.now()-now>3||rows.length>=512)break;
+        const m=mobs[physicsMobCursor%count];physicsMobCursor=(physicsMobCursor+1)%count;
+        if(m.gone||!awake(m.p))continue;
+        const T=typeOf(m),[lo,hi]=mobBox(m);
+        if(!add(m,3,physicsInput(lo,hi,[0,0,0])))break;
+        if(!m.ride&&!add(m,4,predictMobMotion(m,T,lo,hi)))break;
+        if(!m.dying&&T.range&&Math.hypot(px-m.p[0],py-m.p[1],pz-m.p[2])<=T.range){
+          const x=m.p[0],y=m.p[1]+T.eye,z=m.p[2];
+          if(!add(m,2,physicsInput([x,y,z],[x,y,z],[px-x,eyeY-y,pz-z])))break;
+        }
+      }
+    }
+    if(clock%2===0)addMobs();
     for(const f of falling)if(!f.done&&awake([f.x,0,f.z])){
       const x=f.x+0.5,z=f.z+0.5;
       if(!add(f,1,physicsInput([x-0.49,f.y,z-0.49],[x+0.49,f.y+0.98,z+0.49],[0,f.v-0.04,0])))break;
@@ -11125,6 +11173,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       const {p,v}=o;
       if(!add(o,0,physicsInput([p[0]-0.25,p[1],p[2]-0.25],[p[0]+0.25,p[1]+0.5,p[2]+0.25],[v[0],v[1]-0.03,v[2]])))break;
     }
+    if(clock%2!==0)addMobs();
     if(!rows.length)return;
     const updates=[],transfer=[],nextCache=new Map();
     for(const row of sections.values()){
@@ -11141,19 +11190,25 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       physicsCache=nextCache;physicsStats.submitted+=rows.length;
     }catch{stopPhysicsWorker();}
   }
+  const physicsHas=(object,mode)=>physicsResults.get(object)?.has(mode)??false;
   function takePhysicsForecast(object,mode,input,at=0) {
-    const row=physicsResults.get(object);
+    const modes=physicsResults.get(object),row=modes?.get(mode);
     if(!row){physicsStats.misses++;return null;}
-    physicsResults.delete(object);
-    if(row.epoch!==physicsEpoch||row.target!==clock||row.mode!==mode){physicsStats.stale++;return null;}
-    for(let i=0;i<11;i++)if(row.input[i]!==input[at+i]){physicsStats.stale++;return null;}
-    if(row.input[15]!==input[at+15]||!row.out.every(Number.isFinite)){physicsStats.stale++;return null;}
-    for(const [cx,k,cz,token] of row.local)if((k===-1?slotAt(cx,cz)>=0:navToken(cx,k,cz))!==token){physicsStats.stale++;return null;}
+    const forget=()=>{modes.delete(mode);if(!modes.size)physicsResults.delete(object);};
+    const reject=()=>{forget();physicsStats.stale++;return null;};
+    if(row.epoch!==physicsEpoch||row.target!==clock||row.mode!==mode)return reject();
+    for(let i=0;i<11;i++)if(row.input[i]!==input[at+i])return reject();
+    if(row.input[15]!==input[at+15]||!row.out.every(Number.isFinite))return reject();
+    for(const [cx,k,cz,token] of row.local)if((k===-1?slotAt(cx,cz)>=0:navToken(cx,k,cz))!==token)return reject();
+    // 同一刻可能两次检查视线（追踪、攻击）；每次仍重新验证地形。
+    if(mode!==2)forget();
     physicsStats.used++;return row.out;
   }
   const forecastOut=new Float64Array(JOBS*4),forecastMiss=new Uint16Array(JOBS);
   function moveForecastBatch(objects,n) {
-    if(!physicsResults.size){physicsStats.fallbacks+=n;wasm.move_batch(n);return;}
+    let any=false;
+    if(physicsResults.size)for(let i=0;i<n&&!any;i++)any=physicsHas(objects[i],0);
+    if(!any){physicsStats.fallbacks+=n;wasm.move_batch(n);return;}
     let misses=0;
     for(let i=0;i<n;i++){
       const got=takePhysicsForecast(objects[i],0,jobs,i*16);
@@ -11189,9 +11244,11 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   // 一次移动（原版 Entity.collide）：先竖直，再按水平分量较大的轴优先；挡住时试着走上台阶。lo、hi 会跟着移动。返回的数组下次还会用，要留着得复制
   const STEP = 0.6, moved = [0, 0, 0];
-  function moveBox(lo, hi, v, ground, step = STEP) {
+  function moveBox(lo, hi, v, ground, step = STEP, forecastMob = null) {
     putJob(0, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], v, step, ground);
-    wasm.move_batch(1);
+    const forecast=forecastMob&&physicsHas(forecastMob,4)?takePhysicsForecast(forecastMob,4,jobs):null;
+    if(forecast){jobs.set(forecast,11);physicsStats.mobMoves++;}
+    else{if(forecastMob)physicsStats.mobMoveFallbacks++;wasm.move_batch(1);}
     for (let i = 0; i < 3; i++) { const d = jobs[11 + i]; moved[i] = d; lo[i] += d; hi[i] += d; }
     return moved;
   }
@@ -12024,7 +12081,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   startGrowing(); startCulling(); startPathWorkers(); startPhysicsWorker();
   try { newWorld(data); } catch { newWorld(); }
   addEventListener("pagehide", save);
-  window.__game = { get logicStats() { return {...logicStats, workers:pathWorkers.length, ready:pathWorkers.filter(w=>w.ready).length, queued:pathQueue.size, busy:pathWorkers.filter(w=>w.job).length}; }, get terrainStats() { return {...terrainStats, regions:regions.size, growing:growing.size, uploadRate:uploads.rate, frameCpuMs:lastCpuFrame, workBudgetMs:frameHeadroom}; }, wasm, walk, state, get drops() { return drops; }, get mining() { return mining; }, get fov() { return opt.fov * fovMod; }, hand, get physicsStats() { return {...physicsStats,ready:physicsReady,pending:physicsPending?.rows.length??0,cached:physicsResults.size}; }, get simulationStats() { return { ...simulationClock.stats(), driver: simulationDriver, targetTPS: 1 / TICK }; }, step: n => { while (n--) simulationStep(); simulationClock.reset(); sampleRenderPose(performance.now() + TICK * 1000); }, get tileSize() { return tiles.width; }, openInv, closeInv, drawInv, BLOCKS, TABS, get carried() { return carried; }, get creative() { return creative; }, set creative(v) { creative = v; }, get tab() { return tab; }, get store() { return store; }, items, pickBlock, get sprinting() { return sprint; }, place, get inv() { return inv; }, look: (y, p) => { yaw = y; pitch = p; }, view: v => { view = v; }, get bodyYaw() { return bodyYaw; } };
+  window.__game = { get logicStats() { return {...logicStats, workers:pathWorkers.length, ready:pathWorkers.filter(w=>w.ready).length, queued:pathQueue.size, busy:pathWorkers.filter(w=>w.job).length}; }, get terrainStats() { return {...terrainStats, regions:regions.size, growing:growing.size, uploadRate:uploads.rate, frameCpuMs:lastCpuFrame, workBudgetMs:frameHeadroom}; }, wasm, walk, state, get drops() { return drops; }, get mining() { return mining; }, get fov() { return opt.fov * fovMod; }, hand, get physicsStats() { return {...physicsStats,ready:physicsReady,pending:physicsPending?.rows.length??0,cached:[...physicsResults.values()].reduce((n,m)=>n+m.size,0)}; }, get simulationStats() { return { ...simulationClock.stats(), driver: simulationDriver, targetTPS: 1 / TICK }; }, step: n => { while (n--) simulationStep(); simulationClock.reset(); sampleRenderPose(performance.now() + TICK * 1000); }, get tileSize() { return tiles.width; }, openInv, closeInv, drawInv, BLOCKS, TABS, get carried() { return carried; }, get creative() { return creative; }, set creative(v) { creative = v; }, get tab() { return tab; }, get store() { return store; }, items, pickBlock, get sprinting() { return sprint; }, place, get inv() { return inv; }, look: (y, p) => { yaw = y; pitch = p; }, view: v => { view = v; }, get bodyYaw() { return bodyYaw; } };
   $("msg").textContent = "";
   openScreen("title");
   getPackingWorkers();
