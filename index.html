@@ -1367,8 +1367,64 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     for(let i=0;i<next.length;i++)if(next[i]!==old[i])return false;
     return true;
   }
+  // 保留最近提交的完整打包数据；仅比较真实字节，不依赖哈希或固定网格拓扑。
+  const meshPatchCache=new Map(), MESH_PATCH_LIMIT=((navigator.deviceMemory||4)<=2?4:12)*1024*1024, MESH_PATCH_MAX=512*1024;
+  let meshPatchBytes=0;
+  Object.assign(terrainStats,{meshPatchCacheBytes:0,meshPatchUpdates:0,meshPatchRanges:0,meshPatchSavedBytes:0,meshPatchUnchanged:0,
+    specialCacheBytes:0,specialGeometryReused:0,specialGeometryBuilt:0,specialGeometryRelit:0});
+  function forgetMeshPatch(s) {
+    const old=meshPatchCache.get(s);
+    if(old){meshPatchCache.delete(s);meshPatchBytes-=old.byteLength;terrainStats.meshPatchCacheBytes=meshPatchBytes;}
+  }
+  function rememberMeshPatch(s,mesh) {
+    forgetMeshPatch(s);
+    const bytes=mesh.packed.byteLength;
+    if(!bytes||bytes>MESH_PATCH_MAX)return;
+    while(meshPatchBytes+bytes>MESH_PATCH_LIMIT)forgetMeshPatch(meshPatchCache.keys().next().value);
+    // packed 独立分配，提交后不再修改，直接保留所有权，不需要再复制一份。
+    meshPatchCache.set(s,new Uint32Array(mesh.packed));meshPatchBytes+=bytes;terrainStats.meshPatchCacheBytes=meshPatchBytes;
+  }
+  function diffMeshWords(old,next) {
+    // 范围完全以 4 字节对齐；间隔不超过 128B 时合并，限制写入调用数量。
+    // 即使顶点数或索引起点改变，也比较实际目标地址；旧尾部不再被新网格引用。
+    const ranges=[];let bytes=0;
+    for(let i=0;i<next.length;i++){
+      if(i<old.length&&old[i]===next[i])continue;
+      const start=i;
+      while(i+1<next.length&&(i+1>=old.length||old[i+1]!==next[i+1]))i++;
+      const end=(i+1)*4,last=ranges[ranges.length-1],at=start*4;
+      if(last&&at-last[0]-last[1]<=128){const width=end-last[0];bytes+=width-last[1];last[1]=width;}
+      else {ranges.push([at,end-at]);bytes+=end-at;}
+      if(ranges.length>24||bytes>next.byteLength*0.8)return null;
+    }
+    return {ranges,bytes};
+  }
+  function terrainUploadPlan(s,mesh,lightOnly=false) {
+    if(!mesh.sourceBytes||!s.alloc||s.cap<mesh.packed.byteLength)return null;
+    const indexReused=lightOnly&&canReuseMeshIndices(s,mesh),old=meshPatchCache.get(s);
+    if(old&&mesh.packed.byteLength<=MESH_PATCH_MAX){
+      const diff=diffMeshWords(old,new Uint32Array(mesh.packed));
+      if(diff)return {...diff,indexReused,local:true};
+    }
+    // 缓存不足或变化太分散时，仍保留上一版的纯顶点上传优化。
+    if(indexReused)return {ranges:[[0,mesh.vbytes]],bytes:mesh.vbytes,indexReused:true,local:false};
+    return null;
+  }
+  // 仅缓存不依赖邻格的植物/普通火把几何；按段管理，槽位卸载时清除。
+  const specialCache=new Map(), SPECIAL_CACHE_LIMIT=((navigator.deviceMemory||4)<=2?2:6)*1024*1024, SPECIAL_SECTION_LIMIT=512*1024;
+  let specialCacheBytes=0;
+  function takeSpecialMesh(s) {
+    const old=specialCache.get(s);
+    if(old){specialCache.delete(s);specialCacheBytes-=old.bytes;terrainStats.specialCacheBytes=specialCacheBytes;}
+    return old;
+  }
+  function rememberSpecialMesh(s,entry) {
+    if(!entry.bytes)return;
+    while(specialCacheBytes+entry.bytes>SPECIAL_CACHE_LIMIT)takeSpecialMesh(specialCache.keys().next().value);
+    specialCache.set(s,entry);specialCacheBytes+=entry.bytes;terrainStats.specialCacheBytes=specialCacheBytes;
+  }
   function giveBack(s) {
-    forgetMeshIndices(s);
+    forgetMeshIndices(s);forgetMeshPatch(s);
     const a = s.alloc;
     if (!a) return;
     terrainStats.vertexBytes -= s.vbytes || 0; terrainStats.indexBytes -= s.ibytes || 0;
@@ -1761,7 +1817,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const s=p.s;
     if(packingJobs.delete(p.ticket)){terrainStats.workerStale++;s.packTicket=0;if(loaded.has(pool[s.slot])){dirty[s.i]=Math.max(dirty[s.i],p.job.originalDirty||1);dirtyChunk[s.slot]=1;}}
   }
-  function finishMesh(ticket,job,mesh,graph,wetCells,lightHalo=null,holder=null,reuseIndices=false) {
+  function finishMesh(ticket,job,mesh,graph,wetCells,lightHalo=null,holder=null,patch=null) {
     const s=job.s;
     packingJobs.delete(ticket);s.packTicket=0;
     if(!validPacking(job,s)) {
@@ -1771,7 +1827,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
     // 网格、当前流体和真实六向遮挡数据在同一次主线程提交中生效。
     closeGraph(s,graph);
-    meshFluid(s,wetCells,lightHalo);applyTerrainMesh(s,mesh,holder,reuseIndices);
+    meshFluid(s,wetCells,lightHalo);applyTerrainMesh(s,mesh,holder,patch);
     terrainStats.workerCompleted++;
   }
   function pumpParts() {
@@ -1802,21 +1858,21 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       const s=job.s,room=uploadRoom();
       // 已过期的大网格先丢弃，不能卡住整个上传队列。
       if(!validPacking(job,s)){readyMeshes.splice(best,1);finishMesh(ticket,job,mesh,graph,wetCells,lightHalo);continue;}
-      const reuseIndices=job.originalDirty===1&&mesh.vbytes<=room&&canReuseMeshIndices(s,mesh);
-      const size=reuseIndices?mesh.vbytes:mesh.packed.byteLength;
-      if(size>room) {
+      const patch=terrainUploadPlan(s,mesh,job.originalDirty===1);
+      const size=patch?patch.bytes:mesh.packed.byteLength;
+      if(size>Math.max(0,room)) {
         uploads.starved=true;
         if(room<32768||parts.length>=4)return false;
         // 放不下：先占好地方，这一帧送一部分
         readyMeshes.splice(best,1);
         const holder={x:s.x,y:s.y,z:s.z,slot:s.slot,i:s.i,alloc:null,buf:null,cap:0};
-        fitBuffer(holder,size);
+        fitBuffer(holder,mesh.packed.byteLength);
         holder.part=s.part={s,ticket,job,mesh,graph,wetCells,lightHalo,holder,at:0};
         parts.push(s.part);terrainStats.splitUploads++;
         pumpParts();return false;
       }
       readyMeshes.splice(best,1);first=false;
-      finishMesh(ticket,job,mesh,graph,wetCells,lightHalo,null,reuseIndices);
+      finishMesh(ticket,job,mesh,graph,wetCells,lightHalo,null,patch);
     }
     terrainStats.workerJobs=packingJobs.size;
     return readyMeshes.length>0;
@@ -2800,7 +2856,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   function unloadChunk(c) {
     terrainRevision++;
-    for (const o of c.sections) { cancelPacking(o); giveBack(o); o.wet.buf?.destroy(); releaseWater(o.wet); Object.assign(o, { count: 0 }); Object.assign(o.wet, { buf: null, cap: 0, lava: 0, water: 0, plants: 0, sorted: "" }); }
+    for (const o of c.sections) { cancelPacking(o); giveBack(o); takeSpecialMesh(o); o.wet.buf?.destroy(); releaseWater(o.wet); Object.assign(o, { count: 0 }); Object.assign(o.wet, { buf: null, cap: 0, lava: 0, water: 0, plants: 0, sorted: "" }); }
     for (const list of [fluidTicks, fallTicks, fires, redTicks]) for (const i of list.keys()) if (Math.floor(i / CHUNK) === c.slot) list.delete(i);
     for (let k = -1; k <= 1; k++) for (let a = -1; a <= 1; a++) { const n = a || k ? slotAt(c.cx + a, c.cz + k) : -1; if (n >= 0) pool[n].near--; }
     c.live.clear();
@@ -6820,22 +6876,57 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     device.queue.writeBuffer(o.buf,o.lava*24,water.data,0,count*24);
     terrainStats.uploadedThisFrame+=count*24;
   }
+  // 单格模型的坐标/UV 不变时直接拷贝；光变化只重写每个顶点的光照位。
+  function appendSpecialGeometry(m,record,light) {
+    const count=record.words.length/6,end=(m.n+count)*24;
+    if(end>m.data.byteLength){
+      const old=new Uint8Array(m.data);let cap=old.byteLength;
+      while(cap<end)cap*=2;
+      m.data=new ArrayBuffer(cap);new Uint8Array(m.data).set(old);
+    }
+    if(m.of!==m.data){m.of=m.data;m.f=new Float32Array(m.data);m.u=new Uint32Array(m.data);}
+    const at=m.n*6; m.u.set(record.words,at);
+    if(record.light!==light)for(let i=at+5;i<at+record.words.length;i+=6)m.u[i]=(m.u[i]&~0xff00)|light|(record.tile&0xff00);
+    m.n+=count;
+  }
+  function meshSpecialCell(old,next,j,x,y,z,b,plant) {
+    const m=wetMesh[2],levels=levelOf(x,y,z),light=(levels[0]<<8)|(levels[1]<<12);
+    const tile=tileBits(plant?b:TORCH),shift=plant&&isFlower(b)?wasm.plant_shift(x,z):0;
+    const record=old?.cells.get(j);
+    if(record&&record.b===b&&record.tile===tile&&record.shift===shift&&record.plant===plant){
+      appendSpecialGeometry(m,record,light);terrainStats.specialGeometryReused++;
+      if(light!==record.light)terrainStats.specialGeometryRelit++;
+      if(next.bytes+record.words.byteLength<=SPECIAL_SECTION_LIMIT){next.cells.set(j,record);next.bytes+=record.words.byteLength;}
+    } else {
+      const start=m.n*6;
+      if(plant)plantCell(x,y,z,b,levels);else torchCell(x,y,z,b,levels);
+      terrainStats.specialGeometryBuilt++;
+      const end=m.n*6,bytes=(end-start)*4;
+      if(bytes&&next.bytes+bytes<=SPECIAL_SECTION_LIMIT){
+        const words=new Uint32Array(m.data,start*4,end-start).slice();
+        next.cells.set(j,{b,tile,shift,plant,light,words});next.bytes+=bytes;
+      }
+    }
+  }
   function meshFluid(s,cells=null,lightHalo=null) {
     const o = s.wet;
     for (const m of wetMesh) m.n = 0;
+    const oldSpecial=takeSpecialMesh(s);
     if (!loose[s.i] && !o.buf) return;
+    const nextSpecial={cells:new Map(),bytes:0};
     o.org = [Math.floor(s.x / PERIOD) * PERIOD, 0, Math.floor(s.z / PERIOD) * PERIOD];
     const keep = [...org], oldLighting=meshLighting;
     org.splice(0, 3, ...o.org);
     meshLighting=lightHalo instanceof Uint8Array&&lightHalo.length===18*18*18?{x:s.x,y:s.y,z:s.z,halo:lightHalo}:null;
     try {
-    const visit=(x,y,z,i)=>{ if (mem[i] >= 200) wideCell(x, y, z, wideAt(s.i, i - blockPage[s.i])); else if (mem[i] === ICE) iceCell(x, y, z); else if (mem[i] === FIRE) fireCell(x, y, z); else if (isFluid(mem[i])) fluidCell(x, y, z, mem[i]); else if (isPlant(mem[i])) plantCell(x, y, z, mem[i]); else if (isTorch(mem[i])) torchCell(x, y, z, mem[i]); else if (isPanel(mem[i]) || isRail(mem[i])) boardCell(x, y, z, mem[i]); };
+    const visit=(x,y,z,i)=>{ if (mem[i] >= 200) wideCell(x, y, z, wideAt(s.i, i - blockPage[s.i])); else if (mem[i] === ICE) iceCell(x, y, z); else if (mem[i] === FIRE) fireCell(x, y, z); else if (isFluid(mem[i])) fluidCell(x, y, z, mem[i]); else if (isPlant(mem[i])) meshSpecialCell(oldSpecial,nextSpecial,i-base,x,y,z,mem[i],true); else if (isTorch(mem[i])) meshSpecialCell(oldSpecial,nextSpecial,i-base,x,y,z,mem[i],false); else if (isPanel(mem[i]) || isRail(mem[i])) boardCell(x, y, z, mem[i]); };
     const base=blockPage[s.i];
     if(cells instanceof Uint16Array) {
       for(const j of cells)visit(s.x+(j&15),s.y+(j>>8),s.z+(j>>4&15),base+j);
       terrainStats.wetWorkerScans++;terrainStats.wetSkippedCells+=4096-cells.length;
     } else for(let j=0;j<4096;j++)visit(s.x+(j&15),s.y+(j>>8),s.z+(j>>4&15),base+j);
     } finally { meshLighting=oldLighting;org.splice(0, 3, ...keep); }
+    rememberSpecialMesh(s,nextSpecial);
     const [lava, water, plants] = wetMesh;
     o.lava = lava.n; o.water = water.n; o.plants = plants.n; o.sorted = "";
     if (!lava.n && !water.n && !plants.n) { o.buf?.destroy(); releaseWater(o); o.buf = null; o.cap = 0; return; }
@@ -6846,10 +6937,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     prepareWater(o,water);
   }
   // 原版的 cross 模型：两片对角交叉的贴图，正反两面都不镜像；没有方向阴影和遮蔽，亮度取自己这一格
-  function plantCell(x, y, z, b) {
+  function plantCell(x, y, z, b,levels=levelOf(x,y,z)) {
     const tile = tileBits(b), [ox, oz] = isFlower(b) ? shiftAt(x, z) : [0, 0];
-    if (isCrop(b)) return plantCross(x, y - 0.0625, z, levelOf(x, y, z), tile, ROWS);
-    plantCross(x + ox, y, z + oz, levelOf(x, y, z), tile);
+    if (isCrop(b)) return plantCross(x, y - 0.0625, z, levels, tile, ROWS);
+    plantCross(x + ox, y, z + oz, levels, tile);
   }
   // 火把（原版 template_torch）：顶面、底面和四片整张的侧面；墙上的整体移到墙边再斜 22.5 度。没有方向阴影
   const TORCH_BOXES = [[[7, 0, 7], [9, 10, 9], [2, 3], [[7, 6, 9, 8], [7, 13, 9, 15]]], [[7, 0, 0], [9, 16, 16], [0, 1]], [[0, 0, 7], [16, 16, 9], [4, 5]]];
@@ -6863,8 +6954,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       return [x + 0.5 + i, y + v, z + 0.5 + k];
     };
   };
-  function torchCell(x, y, z, b) {
-    const [sky, block] = levelOf(x, y, z), look = tileBits(TORCH) | sky << 8 | block << 12 | 255 << 16, place = torchPlace(x, y, z, b), at = p => place(p.map(v => v / 16));
+  function torchCell(x, y, z, b,levels=levelOf(x,y,z)) {
+    const [sky, block] = levels, look = tileBits(TORCH) | sky << 8 | block << 12 | 255 << 16, place = torchPlace(x, y, z, b), at = p => place(p.map(v => v / 16));
     for (const [lo, hi, sides, uvs] of TORCH_BOXES) sides.forEach((f, n) => {
       const q = FACES[f], [u0, v0, u1, v1] = uvs?.[n] ?? [0, 0, 16, 16];
       plainQuad(wetMesh[2], [0, 1, 2, 3].map(k => at([0, 1, 2].map(i => lo[i] + q[k * 3 + i] * (hi[i] - lo[i])))), UV.map(([a, c]) => [(u0 + a * (u1 - u0)) / 16, (v0 + c * (v1 - v0)) / 16]), look);
@@ -7073,7 +7164,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   let frameHeadroom=4, frameWorkStart=0, lastCpuFrame=0;
   function workBudget(max) { return Math.max(0.5, Math.min(max, frameHeadroom-(performance.now()-frameWorkStart))); }
   let lastBorn=-Infinity;
-  function applyTerrainMesh(s,mesh,holder=null,reuseIndices=false) {
+  function applyTerrainMesh(s,mesh,holder=null,patch=null) {
     terrainRevision++;
     s.count=mesh.sourceBytes/16;
     if (s.fresh) {   // 第一次建好：离得近的和进入世界前就建好的直接显示
@@ -7094,17 +7185,26 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       const {alloc}=holder;
       alloc.slab.allocations.delete(holder);alloc.slab.allocations.add(s);
       Object.assign(s,{alloc,buf:holder.buf,cap:holder.cap});holder.alloc=null;
-    } else if(!reuseIndices)fitBuffer(s,mesh.packed.byteLength);
+    } else if(!patch)fitBuffer(s,mesh.packed.byteLength);
     terrainStats.vertexBytes+=mesh.vbytes-(s.vbytes||0);
     terrainStats.indexBytes+=mesh.ibytes-(s.ibytes||0);
     terrainStats.sourceBytes+=mesh.sourceBytes-(s.sourceBytes||0);
     const {packed,...meta}=mesh;Object.assign(s,meta);
     if(!holder){
-      const bytes=reuseIndices?mesh.vbytes:packed.byteLength;
-      device.queue.writeBuffer(s.buf,s.alloc.offset,packed,0,bytes);terrainStats.uploadedThisFrame+=bytes;
-      if(reuseIndices){terrainStats.lightIndexReuses++;terrainStats.lightIndexSavedBytes+=packed.byteLength-bytes;}
+      if(patch){
+        // 所有区间在同一次主线程提交中排队，随后才允许下一帧绘制。
+        for(const [at,n] of patch.ranges)device.queue.writeBuffer(s.buf,s.alloc.offset+at,packed,at,n);
+        terrainStats.uploadedThisFrame+=patch.bytes;
+        if(patch.indexReused){
+          const writtenIndices=patch.ranges.reduce((n,[at,len])=>n+Math.max(0,at+len-Math.max(at,mesh.vbytes)),0);
+          terrainStats.lightIndexReuses++;terrainStats.lightIndexSavedBytes+=packed.byteLength-mesh.vbytes-writtenIndices;
+        }
+        if(patch.local){terrainStats.meshPatchUpdates++;terrainStats.meshPatchRanges+=patch.ranges.length;terrainStats.meshPatchSavedBytes+=packed.byteLength-patch.bytes;if(!patch.bytes)terrainStats.meshPatchUnchanged++;}
+      } else {
+        device.queue.writeBuffer(s.buf,s.alloc.offset,packed,0,packed.byteLength);terrainStats.uploadedThisFrame+=packed.byteLength;
+      }
     }
-    rememberMeshIndices(s,mesh,reuseIndices);
+    rememberMeshIndices(s,mesh,!!patch?.indexReused);rememberMeshPatch(s,mesh);
     s.alloc.slab.revision++;
     live.add(s);
   }
@@ -7141,7 +7241,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     terrainStats.syncWasmBuilt++;
     if(n){
       const mesh=packTerrain(new Uint32Array(wasm.memory.buffer,wasm.mesh_ptr(),n*4));
-      applyTerrainMesh(s,mesh,null,originalDirty===1&&canReuseMeshIndices(s,mesh));
+      applyTerrainMesh(s,mesh,null,terrainUploadPlan(s,mesh,originalDirty===1));
     }
     else applyTerrainMesh(s,{sourceBytes:0});
     return true;
