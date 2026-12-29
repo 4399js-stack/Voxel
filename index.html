@@ -7109,7 +7109,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (shadowCount) { pass.setPipeline(shadowPipe); pass.setVertexBuffer(0, shadowMesh.buf); pass.draw(shadowCount); }
     pass.setPipeline(skyPipe);
     pass.draw(3);
-    if (hit) { pass.setVertexBuffer(0, lineBuf); if (opt.outline) { pass.setPipeline(darkLine); pass.draw(lineCount / 2); pass.setPipeline(litLine); pass.draw(lineCount / 2, 1, lineCount / 2); } else { pass.setPipeline(linePipe); pass.draw(lineCount); } }
+    if (lineCount > 0) { pass.setVertexBuffer(0, lineBuf); if (opt.outline) { pass.setPipeline(darkLine); pass.draw(lineCount / 2); pass.setPipeline(litLine); pass.draw(lineCount / 2, 1, lineCount / 2); } else { pass.setPipeline(linePipe); pass.draw(lineCount); } }
     if (maskCount) { pass.setPipeline(maskPipe); pass.setVertexBuffer(0, maskMesh.buf); pass.draw(maskCount); }
     if (m[35] >= 0 && [GLASS, ICE].includes(blockAt(...mining.cell))) { pass.setPipeline(crackPipe); pass.draw(36); }
     const drawWater = () => {
@@ -12098,7 +12098,16 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const still = video.idle ? now - touched : 0;
     return Math.min(video.fps >= 260 ? Infinity : video.fps, still > 600000 ? 10 : still > 60000 ? 30 : Infinity);
   }
+  // 渲染回调异常不再悄无声息地停止并留下黑屏；显示错误以便定位。
   function frame(now) {
+    try { frameOnce(now); }
+    catch (err) {
+      console.error("Render frame failed:",err);
+      const msg=$("msg");msg.classList.remove("drawn");msg.style.zIndex="1000";
+      fail("画面渲染失败："+(err?.message??String(err)));
+    }
+  }
+  function frameOnce(now) {
     const cap = frameCap(now);
     if (now > last && now < nextFrame - 2) return requestAnimationFrame(frame);
     nextFrame = Math.max(now, Math.min(nextFrame, now) + 1000 / cap);
