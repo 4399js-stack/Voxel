@@ -6438,9 +6438,9 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
 
   // 第三人称：关节角度按原版 HumanoidModel 的公式
   function buildPlayer() {
-    const pose=renderSnapshot,t=acc/TICK,body=pose.prevBody+wrap(pose.bodyYaw-pose.prevBody)*t;
+    const pose=renderSnapshot,{hand,pulling,selected,offSelected,armor}=pose.appearance,t=acc/TICK,body=pose.prevBody+wrap(pose.bodyYaw-pose.prevBody)*t;
     const amount=Math.min(1,pose.prevLimb+(pose.limb-pose.prevLimb)*t),at=(pose.prevPhase+(pose.phase-pose.prevPhase)*t)*0.6662;
-    const old = pose.age + t, swing = swingAt(t), lefty = !!opt.hand, [block, other] = lefty ? [offhand[0]?.b, inv[slot]?.b] : [inv[slot]?.b, offhand[0]?.b], swingL = !!hand.off !== lefty;
+    const old = pose.age + t, swing = renderSwingAt(t), lefty = !!opt.hand, [block, other] = lefty ? [offSelected, selected] : [selected, offSelected], swingL = !!hand.off !== lefty;
     const headX = -pitch, headY = wrap(pose.prevHead + wrap(pose.headYaw - pose.prevHead) * t - body);
     const legR = { x: Math.cos(at) * 1.4 * amount, y: 0.005, z: 0.005 }, legL = { x: -Math.cos(at) * 1.4 * amount, y: -0.005, z: -0.005 };
     const armR = { x: -Math.cos(at) * amount, y: 0, z: 0, p: [...PARTS.armR.pivot] };
@@ -6476,7 +6476,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const draw = (name, pose) => {
       bodyPart(playerMesh, name, pose, same, glow);
       const { uv: [, , w, h, d], min } = PARTS[name];
-      for (const a of armorOn(name)) box(pose, [a.u, a.v + (a.inner ? 32 : 0), ...min, w, h, d, a.grow, name.endsWith("L")], wornLayer(a.mat) & 31 | wornLayer(a.mat) >> 5 << 25, lit);
+      for (const a of armorOn(name,armor)) box(pose, [a.u, a.v + (a.inner ? 32 : 0), ...min, w, h, d, a.grow, name.endsWith("L")], wornLayer(a.mat) & 31 | wornLayer(a.mat) >> 5 << 25, lit);
     };
     draw("head", joint(shift(PARTS.head.pivot, bend.head), { x: headX, y: headY }));
     draw("torso", joint(shift(PARTS.torso.pivot, bend.body), { x: bend.torso, y: twist }));
@@ -6487,7 +6487,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (other) {
       const held = left.rotX(-Math.PI / 2).rotY(Math.PI).move(-1 / 16, 0.125, -0.625), flat = isFlat(other);
       const p = flat ? gripped(held, other, -1) : held.move(0, 2.5 / 16, 0).rotX(75 * DEG).rotY(-45 * DEG).scale(0.375).move(-0.5, -0.5, -0.5);
-      if (flat) flatItem(flatLoose, lookOf(other, !lefty), (x, y, z) => p.at(x, y, z), levelsAt(renderPos[0], renderPos[1] + pose.eyeHeight, renderPos[2]));
+      if (flat) flatItem(flatLoose, renderLookOf(other, !lefty), (x, y, z) => p.at(x, y, z), levelsAt(renderPos[0], renderPos[1] + pose.eyeHeight, renderPos[2]));
       else if (isModel(other)) flatItem(flatLoose, other, (x, y, z) => p.at(x, y, z), lit);
       else cube(playerMesh, (x, y, z) => p.at(x, y, z), other, null, glow);
     }
@@ -6495,7 +6495,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     draw("armR", right);
     if (isFlat(block)) {
       const held = gripped(right.rotX(-Math.PI / 2).rotY(Math.PI).move(1 / 16, 0.125, -0.625), block);
-      flatItem(flatLoose, lookOf(block, lefty), (x, y, z) => held.at(x, y, z), levelsAt(renderPos[0], renderPos[1] + pose.eyeHeight, renderPos[2]));
+      flatItem(flatLoose, renderLookOf(block, lefty), (x, y, z) => held.at(x, y, z), levelsAt(renderPos[0], renderPos[1] + pose.eyeHeight, renderPos[2]));
     } else if (block) {
       const held = right.rotX(-Math.PI / 2).rotY(Math.PI).move(1 / 16, 0.125, -0.625)
         .move(0, 2.5 / 16, 0).rotX(75 * DEG).rotY(45 * DEG).scale(0.375).move(-0.5, -0.5, -0.5);
@@ -6539,14 +6539,15 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
 
   // 第一人称的手：变换顺序和数值按原版 ItemInHandRenderer。toWorld 把镜头坐标变到世界坐标
   function buildHand(bobPose, toWorld) {
+    const {hand,pulling,eating,held,heldOff}=renderSnapshot.appearance;
     handMesh.n = flatHand.n = 0;
-    const t = acc / TICK, swing = swingAt(t), glow = lightAt(...renderEye()), lefty = !!opt.hand;
+    const t = acc / TICK, swing = renderSwingAt(t), glow = lightAt(...renderEye()), lefty = !!opt.hand;
     const mid = (a, b) => 1 - (a + (b - a) * t), lowMain = mid(hand.prevMain, hand.main), lowOff = mid(hand.prevLeft, hand.left), isOff = o => !!o?.off !== lefty;   // isOff：这件事在左手上
     const g = isOff(hand) ? 0 : swing, root = Math.sqrt(g), arc = Math.sin(root * Math.PI), low = lefty ? lowOff : lowMain;
     const lag = (a, b, now) => (now - (a + (b - a) * t)) * 0.1;
     let pose = bobPose.rotX(lag(hand.prevPitch, hand.pitch, -pitch)).rotY(lag(hand.prevYaw, hand.yaw, yaw));
     const bare = pose;
-    const [block, other] = lefty ? [hand.offItem?.b, hand.item?.b] : [hand.item?.b, hand.offItem?.b];   // 右手、左手拿的
+    const [block, other] = lefty ? [heldOff, held] : [held, heldOff];   // 右手、左手拿的
     // 吃东西：送到嘴边，一上一下（原版 applyEatTransform）
     const munch = (p, side) => {
       const left = eating.left - t + 1, f = left / 32, near = 1 - f ** 27;
@@ -6566,7 +6567,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
         .rotY(-(45 - Math.sin(g * g * Math.PI) * 20) * DEG).rotZ(20 * arc * DEG).rotX(-80 * arc * DEG).rotY(45 * DEG);
       if (isFlat(other)) {
         const p = isRod(other) ? held.move(0, 1.6 / 16, 0.8 / 16).rotY(90 * DEG).rotZ(25 * DEG).scale(0.68).move(-0.5, -0.5, -0.5) : held.move(-1.13 / 16, 3.2 / 16, 1.13 / 16).rotY((isTool(other) ? -90 : 90) * DEG).rotZ((isTool(other) ? 25 : -25) * DEG).scale(0.68).move(-0.5, -0.5, -0.5);
-        flatItem(flatHand, lookOf(other, !lefty), (x, y, z) => toWorld(p.at(x, y, z)), levelsAt(...renderEye()));
+        flatItem(flatHand, renderLookOf(other, !lefty), (x, y, z) => toWorld(p.at(x, y, z)), levelsAt(...renderEye()));
       } else {
         const p = held.rotY(-45 * DEG).scale(0.4).move(-0.5, -0.5, -0.5);
         if (isModel(other)) flatItem(flatHand, other, (x, y, z) => toWorld(p.at(x, y, z)), levelsAt(...renderEye())); else cube(handMesh, (x, y, z) => toWorld(p.at(x, y, z)), other, null, glow);
@@ -6580,7 +6581,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
         .rotY((45 - Math.sin(g * g * Math.PI) * 20) * DEG).rotZ(-20 * arc * DEG).rotX(-80 * arc * DEG).rotY(-45 * DEG);
       if (isFlat(block)) {
         pose = (isRod(block) ? pose.move(0, 1.6 / 16, 0.8 / 16).rotY(90 * DEG) : pose.move(1.13 / 16, 3.2 / 16, 1.13 / 16).rotY(-90 * DEG)).rotZ(25 * DEG).scale(0.68).move(-0.5, -0.5, -0.5);
-        flatItem(flatHand, lookOf(block, lefty), (x, y, z) => toWorld(pose.at(x, y, z)), levelsAt(...renderEye()));
+        flatItem(flatHand, renderLookOf(block, lefty), (x, y, z) => toWorld(pose.at(x, y, z)), levelsAt(...renderEye()));
       } else {
       pose = pose.rotY(45 * DEG).scale(0.4).move(-0.5, -0.5, -0.5);
       if (isModel(block)) flatItem(flatHand, block, (x, y, z) => toWorld(pose.at(x, y, z)), levelsAt(...renderEye())); else cube(handMesh, (x, y, z) => toWorld(pose.at(x, y, z)), block, null, glow);
@@ -9875,7 +9876,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     let from;
     if (view) { const a = pose.prevBody + wrap(pose.bodyYaw - pose.prevBody) * t, fw = [Math.sin(a), -Math.cos(a)]; from = [renderPos[0] + fw[0] * 0.8 - fw[1] * 0.35 * side, renderPos[1] + pose.eyeHeight - (pose.crouch ? 0.6375 : 0.45), renderPos[2] + fw[1] * 0.8 + fw[0] * 0.35 * side]; }
     else {
-      const wide = canvas.width / canvas.height, tan = Math.tan(35 * DEG), k = Math.sqrt(swingAt(t)), a = Math.sin(k * Math.PI);
+      const wide = canvas.width / canvas.height, tan = Math.tan(35 * DEG), k = Math.sqrt(renderSwingAt(t)), a = Math.sin(k * Math.PI);
       const q = new Pose().rotX(a * 0.7 * -1).rotY(a * 0.5).at(0.525 * tan * wide * 0.6857 * side, -0.1 * tan * 0.6857, -0.6857);
       from = [0, 1, 2].map(i => cam[i] + r[i] * q[0] + up[i] * q[1] - f[i] * q[2]);
     }
@@ -11092,8 +11093,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const CART_LAYER = 37 + artLayers, SADDLE_LAYER = CART_LAYER + 1, COW_LAYER = CART_LAYER + 2, SLIME_LAYER = CART_LAYER + 3, BOAT_LAYER = CART_LAYER + 4, OAR_LAYER = CART_LAYER + 5, CHICKEN_LAYER = CART_LAYER + 6, GHAST_LAYER = CART_LAYER + 7, PIGLIN_LAYER = CART_LAYER + 8, SPARK_LAYER = CART_LAYER + 9, MOB_LAYERS = CART_LAYER + 20, coatLayer = i => i < 6 ? 20 + i : CART_LAYER + 4 + i, hiLayer = l => l & 31 | l >> 5 << 25;   // 20-25 绵羊，26 影子，27-28 横扫，29-31 盔甲（皮革、锁链、铁；上半是头胸脚，下半是护腿），32-34 箱子：单个、左半、右半，35-36 金、钻石盔甲，37 起是画，最后几层是矿车（下半是红石的小红点）、猪鞍、牛、史莱姆（下半是雪球）、船身、船桨和鸡（下半是小鸡、浮标、水花、音符和火球）、恶魂（下半是吐火球时的）、僵尸猪灵
   const WORN = ["leather", "chainmail", "iron", "golden", "diamond"], wornLayer = m => m < 3 ? 29 + m : 32 + m;
   // 某个身体部件外面套着的盔甲：[贴图 u, v, 外扩, 材质, 是不是护腿]
-  function armorOn(part) {
-    const [head, chest, legs, feet] = armor.map(s => s && ITEMS[s.b].mat), o = [], put = (m, ...a) => { if (m !== null) o.push([...a, m]); };
+  function armorOn(part,items=armor) {
+    const [head, chest, legs, feet] = items.map(s => s && ITEMS[s.b].mat), o = [], put = (m, ...a) => { if (m !== null) o.push([...a, m]); };
     if (part === "head") { put(head, 0, 0, 1, false); put(head, 32, 0, 1.5, false); }
     if (part === "torso") { put(legs, 16, 16, 0.5, true); put(chest, 16, 16, 1, false); }
     if (part === "armR" || part === "armL") put(chest, 40, 16, 1, false);
@@ -11726,7 +11727,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const simulationActive = () => !document.hidden && !busy && (playing || invOpen || liveScreen());
   // 渲染专用空间索引：每个逻辑快照最多提交一份，Worker 只读取传来的坐标。
   // 按当前格子分组，包围盒覆盖前后两个位置；插值时不会错误剔除快速移动的实体。
-  function buildRenderIndex(rows) {
+  function buildRenderIndex(rows,packet=null) {
     const groups = new Map(), loose = [];
     for (let i=0;i<rows.length;i+=6) {
       const id=i/6, x=rows[i],y=rows[i+1],z=rows[i+2];
@@ -11741,14 +11742,18 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       }
       g.ids.push(id);
     }
-    const bounds=new Float64Array(groups.size*6), offsets=new Uint32Array(groups.size+1), ids=new Uint32Array(rows.length/6-loose.length);
+    const bounds=packet?packet.bounds.subarray(0,groups.size*6):new Float64Array(groups.size*6),
+      offsets=packet?packet.offsets.subarray(0,groups.size+1):new Uint32Array(groups.size+1),
+      ids=packet?packet.ids.subarray(0,rows.length/6-loose.length):new Uint32Array(rows.length/6-loose.length);
     let at=0,n=0;
     for(const g of groups.values()){
       bounds.set(g.lo,n*6);bounds.set(g.hi,n*6+3);
       offsets[n++]=at;ids.set(g.ids,at);at+=g.ids.length;
     }
     offsets[n]=at;
-    return {bounds,offsets,ids,loose:Uint32Array.from(loose)};
+    const looseIds=packet?packet.loose.subarray(0,loose.length):new Uint32Array(loose.length);
+    looseIds.set(loose);
+    return {bounds,offsets,ids,loose:looseIds};
   }
   function queryRenderIndex(index,cam,radius) {
     const chosen=Array.from(index.loose),{bounds,offsets,ids}=index,r2=radius*radius;
@@ -11762,58 +11767,150 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if(chosen.length===ids.length+index.loose.length)return null;
     return chosen.sort((a,b)=>a-b);
   }
+  // 双缓冲：一份可由 Worker 写入，另一份可由渲染读取。每份含输入与输出，避免每刻创建多组数组。
+  // SharedArrayBuffer 只在跨源隔离环境使用；普通部署通过 Transferable 往返回收同一块内存。
+  function renderPacketLayout(sizes){
+    let end=16;
+    const layout=[];
+    for(const [name,n] of sizes){
+      layout.push({name,n,at:end});
+      end+=108*n+4;
+      end=Math.ceil(end/8)*8;
+    }
+    return {layout,bytes:end};
+  }
+  function renderPacketViews(buffer,row){
+    const {at,n}=row;
+    return {
+      rows:new Float64Array(buffer,at,n*6),
+      bounds:new Float64Array(buffer,at+n*48,n*6),
+      offsets:new Uint32Array(buffer,at+n*96,n+1),
+      ids:new Uint32Array(buffer,at+n*100+4,n),
+      loose:new Uint32Array(buffer,at+n*104+4,n)
+    };
+  }
+  function renderPacketSet(header,shared,i,value){
+    if(shared)Atomics.store(header,i,value);else header[i]=value;
+  }
+  function renderPacketGet(header,shared,i){
+    return shared?Atomics.load(header,i):header[i];
+  }
+  function computeRenderPacket(buffer,layout,id,shared){
+    const header=new Int32Array(buffer,0,4);
+    if(renderPacketGet(header,shared,0)!==1||renderPacketGet(header,shared,1)!==(id|0))throw Error("Invalid render packet");
+    const counts=[];
+    for(const row of layout){
+      const views=renderPacketViews(buffer,row),result=buildRenderIndex(views.rows,views);
+      counts.push([result.offsets.length-1,result.loose.length]);
+    }
+    renderPacketSet(header,shared,0,2);
+    return counts;
+  }
+  function readRenderPacket(buffer,layout,id,shared,counts){
+    const header=new Int32Array(buffer,0,4);
+    if(renderPacketGet(header,shared,0)!==2||renderPacketGet(header,shared,1)!==(id|0)||counts.length!==layout.length)throw Error("Stale render packet");
+    const index={};
+    for(let i=0;i<layout.length;i++){
+      const row=layout[i],[groups,loose]=counts[i],v=renderPacketViews(buffer,row);
+      if(!Number.isInteger(groups)||groups<0||groups>row.n||!Number.isInteger(loose)||loose<0||loose>row.n||v.offsets[groups]!==row.n-loose)throw Error("Invalid render packet bounds");
+      index[row.name]={bounds:v.bounds.subarray(0,groups*6),offsets:v.offsets.subarray(0,groups+1),ids:v.ids.subarray(0,row.n-loose),loose:v.loose.subarray(0,loose)};
+    }
+    return index;
+  }
   function renderIndexWorkerMain(){
     self.onmessage=({data})=>{
-      const from=performance.now(),index={},transfer=[];
-      for(const [key,rows] of Object.entries(data.rows)){
-        const result=index[key]=buildRenderIndex(rows);
-        for(const v of Object.values(result))transfer.push(v.buffer);
-      }
-      self.postMessage({id:data.id,index,ms:performance.now()-from},transfer);
+      const from=performance.now();
+      try{
+        const {id,buffer,layout,shared}=data,counts=computeRenderPacket(buffer,layout,id,shared);
+        self.postMessage({id,buffer,counts,ms:performance.now()-from},shared?[]:[buffer]);
+      }catch(err){self.postMessage({id:data.id,error:String(err)});}
     };
   }
   const renderIndexNames=["mobs","carts","arrows","shots","fireballs","primed","orbs","falling","drops"];
-  const renderIndexStats={submitted:0,completed:0,stale:0,errors:0,workerMs:0,bytes:0,queries:0,skipped:0};
-  let renderIndexWorker=null,renderIndexJob=null,renderIndexResult=null,renderIndexSerial=0;
+  const renderIndexStats={submitted:0,completed:0,stale:0,errors:0,workerMs:0,bytes:0,queries:0,skipped:0,allocations:0,reused:0,sharedJobs:0,transferJobs:0,sharedFallbacks:0,lagMs:0};
+  let renderIndexWorker=null,renderIndexJob=null,renderIndexResult=null,renderIndexSerial=0,
+    renderIndexShared=globalThis.crossOriginIsolated===true&&typeof SharedArrayBuffer==="function"&&typeof Atomics==="object",
+    renderIndexTurn=0;
+  const renderIndexSlots=[{buffer:null,busy:false},{buffer:null,busy:false}];
+  function sameRenderIndexLists(a,b){
+    return !!a&&!!b&&renderIndexNames.every(name=>a.entities[name]===b.entities[name]);
+  }
+  function clearRenderIndexResult(){
+    if(renderIndexResult){renderIndexResult.slot.busy=false;renderIndexResult=null;}
+  }
   function stopRenderIndex(){
-    renderIndexWorker?.terminate();renderIndexWorker=null;renderIndexJob=null;renderIndexResult=null;renderIndexStats.errors++;
+    renderIndexWorker?.terminate();renderIndexWorker=null;renderIndexJob=null;renderIndexResult=null;
+    for(const slot of renderIndexSlots){slot.buffer=null;slot.busy=false;}
+    renderIndexStats.errors++;
   }
   function startRenderIndex(){
     if(typeof Worker==="undefined"||(navigator.hardwareConcurrency||4)<4)return;
     let url;
     try{
-      url=URL.createObjectURL(new Blob([buildRenderIndex.toString()+"\n"+renderIndexWorkerMain.toString()+"\nrenderIndexWorkerMain();"],{type:"text/javascript"}));
+      const code=[buildRenderIndex,renderPacketViews,renderPacketSet,renderPacketGet,computeRenderPacket,renderIndexWorkerMain].map(fn=>fn.toString()).join("\n")+"\nrenderIndexWorkerMain();";
+      url=URL.createObjectURL(new Blob([code],{type:"text/javascript"}));
       const w=renderIndexWorker=new Worker(url);
       w.onmessage=({data})=>{
         if(w!==renderIndexWorker||!renderIndexJob||data.id!==renderIndexJob.id)return;
         const job=renderIndexJob;renderIndexJob=null;
-        renderIndexStats.completed++;renderIndexStats.workerMs+=data.ms;
-        if(job.snapshot!==renderSnapshot){renderIndexStats.stale++;return;}
-        renderIndexResult={snapshot:job.snapshot,index:data.index};
+        if(data.error){stopRenderIndex();return;}
+        try{
+          if(!job.shared)job.slot.buffer=data.buffer;
+          const index=readRenderPacket(job.slot.buffer,job.layout,job.id,job.shared,data.counts);
+          renderIndexStats.completed++;renderIndexStats.workerMs+=data.ms;
+          renderIndexStats.lagMs+=(performance.now()-job.sent-renderIndexStats.lagMs)*0.1;
+          if(job.snapshot!==renderSnapshot&&!sameRenderIndexLists(job.snapshot,renderSnapshot)){
+            job.slot.busy=false;renderIndexStats.stale++;
+            // Worker 迟到时立即处理最新快照，而不是再空等一个逻辑刻。
+            dispatchRenderIndex();return;
+          }
+          clearRenderIndexResult();
+          renderIndexResult={snapshot:renderSnapshot,index,slot:job.slot};
+        }catch{stopRenderIndex();}
       };
       w.onerror=w.onmessageerror=()=>{if(w===renderIndexWorker)stopRenderIndex();};
     }catch{stopRenderIndex();}finally{if(url)URL.revokeObjectURL(url);}
   }
   function dispatchRenderIndex(){
-    renderIndexResult=null;
+    if(renderIndexResult&&(renderIndexResult.snapshot===renderSnapshot||sameRenderIndexLists(renderIndexResult.snapshot,renderSnapshot))){renderIndexResult.snapshot=renderSnapshot;return;}
+    clearRenderIndexResult();
     if(renderIndexJob&&performance.now()-renderIndexJob.sent>1000)stopRenderIndex();
-    if(!renderIndexWorker||renderIndexJob)return;
-    const rows={},transfer=[];
-    for(const name of renderIndexNames){
-      const list=renderSnapshot.entities[name];
-      if(list.length<128)continue; // 小场景直接绘制，避免消息开销。
-      const a=rows[name]=new Float64Array(list.length*6);
-      for(let i=0;i<list.length;i++){
-        const o=list[i],at=i*6;
-        if(name==="falling"){a.set([o.x,o.y,o.z,o.x,o.prev,o.z],at);}
-        else {for(let k=0;k<3;k++){a[at+k]=o.p?.[k];a[at+3+k]=o.prev?.[k];}}
+    if(!renderIndexWorker||renderIndexJob||!renderSnapshot)return;
+    const sizes=renderIndexNames.map(name=>[name,renderSnapshot.entities[name].length]).filter(([,n])=>n>=128);
+    if(!sizes.length)return;
+    const {layout,bytes}=renderPacketLayout(sizes);
+    if(bytes>16*1024*1024)return; // 异常大场景直接走原筛选，不无限扩展通信内存。
+    const slot=renderIndexSlots[renderIndexTurn++&1];
+    if(slot.busy)return;
+    const shared=renderIndexShared,id=++renderIndexSerial;
+    try{
+      if(!slot.buffer||slot.buffer.byteLength<bytes){
+        const cap=Math.max(16384,2**Math.ceil(Math.log2(bytes)));
+        slot.buffer=shared?new SharedArrayBuffer(cap):new ArrayBuffer(cap);
+        renderIndexStats.allocations++;
+      }else renderIndexStats.reused++;
+      const buffer=slot.buffer,header=new Int32Array(buffer,0,4);
+      renderPacketSet(header,shared,0,0);
+      for(const row of layout){
+        const list=renderSnapshot.entities[row.name],{rows}=renderPacketViews(buffer,row);
+        for(let i=0;i<list.length;i++){
+          const o=list[i],at=i*6;
+          if(row.name==="falling"){rows[at]=rows[at+3]=o.x;rows[at+1]=o.y;rows[at+4]=o.prev;rows[at+2]=rows[at+5]=o.z;}
+          else for(let k=0;k<3;k++){rows[at+k]=o.p?.[k];rows[at+3+k]=o.prev?.[k];}
+        }
+        renderIndexStats.bytes+=rows.byteLength;
       }
-      transfer.push(a.buffer);renderIndexStats.bytes+=a.byteLength;
+      renderPacketSet(header,shared,1,id|0);
+      renderPacketSet(header,shared,0,1);
+      slot.busy=true;
+      renderIndexJob={id,snapshot:renderSnapshot,sent:performance.now(),slot,layout,shared};
+      renderIndexWorker.postMessage({id,buffer,layout,shared},shared?[]:[buffer]);
+      renderIndexStats.submitted++;renderIndexStats[shared?"sharedJobs":"transferJobs"]++;
+    }catch{
+      slot.busy=false;renderIndexJob=null;
+      if(shared){renderIndexShared=false;renderIndexStats.sharedFallbacks++;for(const slot of renderIndexSlots){slot.buffer=null;slot.busy=false;}dispatchRenderIndex();}
+      else stopRenderIndex();
     }
-    if(!transfer.length)return;
-    renderIndexJob={id:++renderIndexSerial,snapshot:renderSnapshot,sent:performance.now()};
-    try{renderIndexWorker.postMessage({id:renderIndexSerial,rows},transfer);renderIndexStats.submitted++;}
-    catch{stopRenderIndex();}
   }
   function renderCandidates(name,cam,radius){
     const list=renderSnapshot.entities[name],result=renderIndexResult;
@@ -11841,16 +11938,64 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     bobber: "p prev off".split(" "),
     mining: "cell progress".split(" "),
   };
+  // 不变的视觉记录可以安全共享（对象及向量冻结）；静止生物/粒子不必每刻重新分配。
+  const renderRecordCache=new WeakMap(),renderListCache=new WeakMap();
+  const renderSnapshotStats={recordsCreated:0,recordsReused:0,listsCreated:0,listsReused:0};
+  function renderValueEqual(value,old,key){
+    if(key==="ride")return !!value===old;
+    if(Array.isArray(value)||ArrayBuffer.isView(value)){
+      if(!old||value.length!==old.length)return false;
+      for(let i=0;i<value.length;i++)if(!Object.is(value[i],old[i]))return false;
+      return true;
+    }
+    return Object.is(value,old);
+  }
   function renderRecord(o, fields) {
     if (!o) return null;
+    const cached=renderRecordCache.get(o);
+    if(cached?.fields===fields&&fields.every(key=>renderValueEqual(o[key],cached.view[key],key))){
+      renderSnapshotStats.recordsReused++;return cached.view;
+    }
     const out = {};
     for (const key of fields) {
-      const value = o[key];
-      out[key] = key === "ride" ? !!value : Array.isArray(value) || ArrayBuffer.isView(value) ? Object.freeze(Array.from(value)) : value;
+      const value = o[key],old=cached?.fields===fields?cached.view[key]:undefined;
+      out[key] = renderValueEqual(value,old,key)?old:key === "ride" ? !!value : Array.isArray(value) || ArrayBuffer.isView(value) ? Object.freeze(Array.from(value)) : value;
     }
-    return Object.freeze(out);
+    const view=Object.freeze(out);
+    renderRecordCache.set(o,{fields,view});renderSnapshotStats.recordsCreated++;
+    return view;
   }
-  const renderList = (list, fields) => Object.freeze(list.map(o => renderRecord(o, fields)));
+  function renderList(list, fields){
+    const old=renderListCache.get(fields);
+    let next=old&&old.length===list.length?null:new Array(list.length);
+    for(let i=0;i<list.length;i++){
+      const record=renderRecord(list[i],fields);
+      if(!next&&record!==old[i])next=old.slice(0,i);
+      if(next)next[i]=record;
+    }
+    if(!next){renderSnapshotStats.listsReused++;return old;}
+    const view=Object.freeze(next);renderListCache.set(fields,view);renderSnapshotStats.listsCreated++;
+    return view;
+  }
+  const handViewFields="off anim prevAnim prevMain main prevLeft left prevPitch pitch prevYaw yaw".split(" "),
+    pullViewFields=["off","t"],eatViewFields=["off","left"];
+  function captureAppearance(){
+    return Object.freeze({
+      hand:renderRecord(hand,handViewFields),
+      eating:renderRecord(eating,eatViewFields),pulling:renderRecord(pulling,pullViewFields),
+      held:hand.item?.b,heldOff:hand.offItem?.b,selected:inv[slot]?.b,offSelected:offhand[0]?.b,
+      armor:Object.freeze(armor.map(o=>o?Object.freeze({b:o.b}):null))
+    });
+  }
+  function renderSwingAt(t){
+    const h=renderSnapshot.appearance.hand;
+    let d=h.anim-h.prevAnim;if(d<0)d+=1;
+    return h.prevAnim+d*t;
+  }
+  function renderLookOf(b,off){
+    const {pulling}=renderSnapshot.appearance,bobber=renderSnapshot.entities.bobber;
+    return b===BOW&&pulling&&pulling.off===off?bowLook(pulling.t):b===ROD&&bobber&&bobber.off===off?ROD_CAST:b;
+  }
   function publishRenderSnapshot() {
     renderSnapshot=Object.freeze({
       pos:Object.freeze(pos()),prev:Object.freeze([...prevPos]),eyeBefore,eyeNow,eyeHeight:eyeHeight(),crouch,
@@ -11858,6 +12003,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       bob,prevBob,bobDist,prevDist,fovMod,prevFov,vision,bodyYaw,prevBody,headYaw,prevHead,limb,prevLimb,phase,prevPhase,age,
       target:renderTarget?Object.freeze([...renderTarget]):null,dead:me.dead,
       fire:me.fire,hurt:me.hurt,hurtDir:me.hurtDir,deadTime:me.deadTime,riding:!!ride,
+      appearance:captureAppearance(),
       entities:Object.freeze({
         mobs:renderList(mobs,renderFields.mobs),
         carts:renderList(carts,renderFields.carts),
@@ -12473,7 +12619,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   startGrowing(); startCulling(); startPathWorkers(); startPhysicsWorker(); startRenderIndex(); startSaveWorker(); startWaterWorker();
   try { newWorld(data); } catch { newWorld(); }
   addEventListener("pagehide", save);
-  window.__game = { get logicStats() { return {...logicStats, workers:pathWorkers.length, ready:pathWorkers.filter(w=>w.ready).length, queued:pathQueue.size, busy:pathWorkers.filter(w=>w.job).length}; }, get terrainStats() { return {...terrainStats, regions:regions.size, growing:growing.size, uploadRate:uploads.rate, frameCpuMs:lastCpuFrame, workBudgetMs:frameHeadroom}; }, wasm, walk, state, get drops() { return drops; }, get mining() { return mining; }, get fov() { return opt.fov * fovMod; }, hand, get physicsStats() { return {...physicsStats,ready:physicsReady,pending:physicsPending?.rows.length??0,cached:[...physicsResults.values()].reduce((n,m)=>n+m.size,0)}; }, get simulationStats() { return { ...simulationClock.stats(), driver: simulationDriver, targetTPS: 1 / TICK }; }, get renderIndexStats() { return {...renderIndexStats,online:!!renderIndexWorker,pending:!!renderIndexJob}; }, get saveStats() { return {...saveStats,online:!!saveWorker,pending:!!pendingSave}; }, get waterWorkerStats() { return {...waterWorkerStats,online:!!waterWorker,pending:!!waterJob}; }, step: n => { while (n--) simulationStep(); simulationClock.reset(); sampleRenderPose(performance.now() + TICK * 1000); }, get tileSize() { return tiles.width; }, openInv, closeInv, drawInv, BLOCKS, TABS, get carried() { return carried; }, get creative() { return creative; }, set creative(v) { creative = v; }, get tab() { return tab; }, get store() { return store; }, items, pickBlock, get sprinting() { return sprint; }, place, get inv() { return inv; }, look: (y, p) => { yaw = y; pitch = p; }, view: v => { view = v; }, get bodyYaw() { return bodyYaw; } };
+  window.__game = { get logicStats() { return {...logicStats, workers:pathWorkers.length, ready:pathWorkers.filter(w=>w.ready).length, queued:pathQueue.size, busy:pathWorkers.filter(w=>w.job).length}; }, get terrainStats() { return {...terrainStats, regions:regions.size, growing:growing.size, uploadRate:uploads.rate, frameCpuMs:lastCpuFrame, workBudgetMs:frameHeadroom}; }, wasm, walk, state, get drops() { return drops; }, get mining() { return mining; }, get fov() { return opt.fov * fovMod; }, hand, get physicsStats() { return {...physicsStats,ready:physicsReady,pending:physicsPending?.rows.length??0,cached:[...physicsResults.values()].reduce((n,m)=>n+m.size,0)}; }, get simulationStats() { return { ...simulationClock.stats(), driver: simulationDriver, targetTPS: 1 / TICK }; }, get renderSnapshotStats() { return {...renderSnapshotStats}; }, get renderIndexStats() { return {...renderIndexStats,online:!!renderIndexWorker,pending:!!renderIndexJob,transport:renderIndexShared?"shared-double-buffer":"transfer-double-buffer",capacity:renderIndexSlots.reduce((n,s)=>n+(s.buffer?.byteLength||0),0)}; }, get saveStats() { return {...saveStats,online:!!saveWorker,pending:!!pendingSave}; }, get waterWorkerStats() { return {...waterWorkerStats,online:!!waterWorker,pending:!!waterJob}; }, step: n => { while (n--) simulationStep(); simulationClock.reset(); sampleRenderPose(performance.now() + TICK * 1000); }, get tileSize() { return tiles.width; }, openInv, closeInv, drawInv, BLOCKS, TABS, get carried() { return carried; }, get creative() { return creative; }, set creative(v) { creative = v; }, get tab() { return tab; }, get store() { return store; }, items, pickBlock, get sprinting() { return sprint; }, place, get inv() { return inv; }, look: (y, p) => { yaw = y; pitch = p; }, view: v => { view = v; }, get bodyYaw() { return bodyYaw; } };
   $("msg").textContent = "";
   openScreen("title");
   getPackingWorkers();
