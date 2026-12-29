@@ -2823,6 +2823,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     spawnAt = [state()[0], state()[2]];
   }
   function newWorld(data) {
+    resetPaths();
     setDim(data?.dim === 1 ? 1 : 0); dims = data?.dims ?? {}; warp = null; portalTime = portalGlow = portalWait = 0; drawPortalView();
     spawnAt = Array.isArray(data?.spawnAt) && data.spawnAt.every(Number.isFinite) ? data.spawnAt : null; bobber = null; hushAll();
     gen = data?.seed === undefined ? 12 : data.gen ?? 1;
@@ -7703,7 +7704,9 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const wall = (b, x, y, z) => solidId(b) && !isLadder(b) && !(isDoor(b) && doorAt(x, y, z)?.open);   // 开着的门和梯子走得过去
   const roomy = (x, y, z, tall) => { for (let k = 0; k < tall; k++) { const b = blockAt(x, y + k, z); if (wall(b, x, y + k, z) || kindOf(b) === LAVA) return false; } return true; };
   const standable = (x, y, z, tall) => inWorld(x, y, z) && roomy(x, y, z, tall) && (solidId(blockAt(x, y - 1, z)) && !isFence(blockAt(x, y - 1, z)) || kindOf(blockAt(x, y, z)) === WATER);
-  function findPath(from, to, tall, most = 350) {
+  function pathSearch(from, to, tall, most, nav) {
+    const { standable, roomy, inWorld, waterAt, floorOffset } = nav;
+    const SIDES = [[0, -1], [1, 0], [0, 1], [-1, 0]];
     const lay = (v, i) => Math.floor(i === 1 ? v + 0.13 : v), goal = to.map(lay), start = from.map(lay), id = (x, y, z) => (y * 2048 + z - start[2] + 1024) * 2048 + x - start[0] + 1024;
     const guess = (x, y, z) => Math.hypot(x - goal[0], y - goal[1], z - goal[2]);
     const all = new Map(), first = { x: start[0], y: start[1], z: start[2], g: 0, h: guess(...start), from: null, done: false };
@@ -7728,7 +7731,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
           flat[i] = ok && y === c.y;
         } else if (roomy(c.x, c.y + tall, c.z, 1) && standable(x, y + 1, z, tall)) { ok = true; y++; }
         if (!ok) continue;
-        const cost = c.g + (slant ? 1.414 : 1) + (kindOf(blockAt(x, y, z)) === WATER ? 8 : 0), key = id(x, y, z), old = all.get(key);
+        const cost = c.g + (slant ? 1.414 : 1) + (waterAt(x, y, z) ? 8 : 0), key = id(x, y, z), old = all.get(key);
         if (old && (old.done || old.g <= cost)) continue;
         if (old) { old.g = cost; old.from = c; continue; }
         const node = { x, y, z, g: cost, h: guess(x, y, z), from: c, done: false };
@@ -7736,11 +7739,197 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       }
     }
     const path = [];
-    for (let c = best; c.from; c = c.from) path.unshift([c.x + 0.5, c.y - (blockAt(c.x, c.y - 1, c.z) === SLAB ? 0.5 : isFarm(blockAt(c.x, c.y - 1, c.z)) ? 0.0625 : blockAt(c.x, c.y - 1, c.z) === SOUL_SAND ? 0.125 : 0), c.z + 0.5]);
+    for (let c = best; c.from; c = c.from) path.unshift([c.x + 0.5, c.y - floorOffset(c.x, c.y - 1, c.z), c.z + 0.5]);
     return path.length ? path : null;
   }
+
+  function findPath(from, to, tall, most = 350) {
+    return pathSearch(from, to, tall, most, { standable, roomy, inWorld, waterAt: (x,y,z) => kindOf(blockAt(x,y,z)) === WATER,
+      floorOffset: (x,y,z) => { const b=blockAt(x,y,z); return b===SLAB ? 0.5 : isFarm(b) ? 0.0625 : b===SOUL_SAND ? 0.125 : 0; } });
+  }
   const tallOf = m => typeOf(m).h > 1 ? 2 : 1;
-  function goTo(m, to, pace) { m.path = findPath(m.p, to, tallOf(m)); m.pace = pace; m.stuck = 0; return !!m.path; }
+  // ---- 游戏逻辑 Worker：只读地形快照上的 A*，主线程仍掌管生物状态和方块修改 ----
+  // flags: 实体阻挡、梯子、栅栏、水、熔岩、门、门上半；高度偏移以 1/16 格为单位。
+  function pathWorkerMain() {
+    let rules, minY, maxY, wide, oak, iron, pages = new Map();
+    self.onmessage = ({ data }) => {
+      if (data.kind === "init") { ({rules,minY,maxY,wide,oak,iron}=data); self.postMessage({kind:"ready"}); return; }
+      if (data.kind !== "search") return;
+      const t=performance.now(), used=new Map();
+      try {
+        const { bounds, sections, updates, from, to, tall, id, epoch } = data;
+        const keep=new Set(sections.map(v=>v[0]));
+        for(const key of pages.keys()) if(!keep.has(key))pages.delete(key);
+        for(const [key,token,base,ext] of updates)pages.set(key,{token,base,ext});
+        for(const [key,token] of sections)if(pages.get(key)?.token!==token)throw Error("Navigation snapshot missing page");
+        let clipped=false;
+        const [x0,x1,y0,y1,z0,z1]=bounds, columns=new Set(data.columns);
+        const inside=(cx,k,cz)=>cx>=x0&&cx<=x1&&k>=y0&&k<=y1&&cz>=z0&&cz<=z1;
+        const get=(x,y,z,checkOnly=false)=>{
+          const cx=x>>4,cz=z>>4,k=(y-minY)>>4;
+          if(y<minY||y>=maxY)return checkOnly?false:columns.has(cx+","+cz)?0:2;
+          if(!inside(cx,k,cz)){clipped=true;return checkOnly?false:2;}
+          const key=cx+","+k+","+cz, row=pages.get(key);
+          used.set(key,row?.token??null);
+          if(checkOnly)return !!row;
+          if(!row)return 2;
+          const i=(y-minY&15)*256+(z&15)*16+(x&15), b=typeof row.base==="number"?row.base:row.base[i];
+          return b<200?b:wide+((b-200)<<8)+(row.ext?.[i]??0);
+        };
+        const flags=b=>rules[b*2]??1, doorBase=b=>b>=iron?iron:oak;
+        const openDoor=(b,x,y,z)=>{
+          if(flags(b)&64)y--;
+          const lo=get(x,y,z),up=get(x,y+1,z),n=lo-doorBase(lo);
+          return !!(flags(lo)&32)&&n<16&&n>=0&&!!(flags(up)&64)&&doorBase(lo)===doorBase(up)&&!!(n&4);
+        };
+        const roomy=(x,y,z,tall)=>{for(let k=0;k<tall;k++){const b=get(x,y+k,z),f=flags(b);if(f&16||((f&1)&&!(f&2)&&!((f&32)&&openDoor(b,x,y+k,z))))return false;}return true;};
+        const inWorld=(x,y,z)=>get(x,y,z,true);
+        const standable=(x,y,z,tall)=>inWorld(x,y,z)&&roomy(x,y,z,tall)&&((flags(get(x,y-1,z))&5)===1||!!(flags(get(x,y,z))&8));
+        const nav={inWorld,roomy,standable,waterAt:(x,y,z)=>!!(flags(get(x,y,z))&8),floorOffset:(x,y,z)=>(rules[get(x,y,z)*2+1]??0)/16};
+        const path=pathSearch(from,to,tall,350,nav);
+        self.postMessage({kind:"path",id,epoch,path,clipped,used:[...used],ms:performance.now()-t});
+      }catch(err){self.postMessage({kind:"error",id:data.id,epoch:data.epoch,message:String(err)});}
+    };
+  }
+  const logicStats={submitted:0,completed:0,discarded:0,fallbacks:0,workerMs:0,copyBytes:0,cacheHits:0,errors:0};
+  const pathWorkers=[], pathQueue=new Map(), pathResults=[];
+  let pathEpoch=0,pathSerial=0,pathOnline=false,pathCredits=0,pathCopyMs=0;
+  function navRules() {
+    const rules=new Uint8Array(16384*2);
+    for(let b=0;b<16384;b++){
+      rules[b*2]=(solidId(b)?1:0)|(isLadder(b)?2:0)|(isFence(b)?4:0)|(kindOf(b)===WATER?8:0)|(kindOf(b)===LAVA?16:0)|(isDoor(b)?32:0)|(isDoorTop(b)?64:0);
+      rules[b*2+1]=b===SLAB?8:isFarm(b)?1:b===SOUL_SAND?2:0;
+    }
+    return rules;
+  }
+  function stopPathWorkers() {
+    pathOnline=false;logicStats.errors++;
+    for(const w of pathWorkers) {
+      w.worker.terminate();
+      if(w.job&&w.job.mob.pathRequest===w.job) pathQueue.set(w.job.mob,w.job);
+    }
+    pathWorkers.length=0;
+  }
+  function startPathWorkers() {
+    if(typeof Worker==="undefined")return;
+    try {
+      const url=URL.createObjectURL(new Blob([pathSearch.toString()+"\n"+pathWorkerMain.toString()+"\npathWorkerMain();"],{type:"text/javascript"}));
+      const count=Math.max(1,Math.min(2,Math.floor(((navigator.hardwareConcurrency||4)-2)/2)));
+      const rules=navRules();
+      try {
+        for(let i=0;i<count;i++){
+          const worker=new Worker(url), w={worker,ready:false,job:null,cache:new Map(),started:performance.now()};
+          pathWorkers.push(w);
+          worker.onmessage=({data})=>{
+            if(!pathWorkers.includes(w))return;
+            if(data.kind==="ready"){w.ready=true;dispatchPaths();return;}
+            if(data.kind==="error"||data.kind!=="path"||data.id!==w.job?.id){stopPathWorkers();return;}
+            const job=w.job;w.job=null;
+            pathResults.push({job,data});logicStats.workerMs+=data.ms;logicStats.completed++;dispatchPaths();
+          };
+          worker.onerror=()=>{if(pathWorkers.includes(w))stopPathWorkers();};
+          worker.postMessage({kind:"init",rules,minY:MINY,maxY:MAXY,wide:WIDE,oak:DOOR,iron:IRON_DOOR});
+        }
+      } finally { URL.revokeObjectURL(url); }
+      pathOnline=pathWorkers.length>0;
+    } catch {stopPathWorkers();}
+  }
+  function resetPaths() {
+    pathEpoch++;pathQueue.clear();pathResults.length=0;pathCredits=0;pathCopyMs=0;
+    for(const w of pathWorkers)w.cache.clear();
+  }
+  function clearMobPath(m) {
+    m.path=null;m.pathReason=null;m.pathRequest=null;pathQueue.delete(m);
+  }
+  function navToken(cx,k,cz) {
+    const slot=slotAt(cx,cz);
+    if(slot<0||k<0||k>=NY)return null;
+    const i=slot*NY+k;
+    return blockPage[i]+":"+extPage[i]+":"+pageStamp[i];
+  }
+  function capturePath(w,job) {
+    const {from,to}=job, span=(i,pad)=>[Math.floor((Math.min(from[i],to[i])-pad-(i===1?MINY:0))/16),Math.floor((Math.max(from[i],to[i])+pad-(i===1?MINY:0))/16)];
+    const [x0,x1]=span(0,12),[z0,z1]=span(2,12),[a,b]=span(1,12), y0=Math.max(0,a),y1=Math.min(NY-1,b);
+    // Extremely distant targets should not allocate enormous snapshots.
+    if((x1-x0+1)*(z1-z0+1)*(y1-y0+1)>512||y0>y1)return null;
+    const sections=[],updates=[],transfer=[],columns=[],cache=new Map();
+    for(let cx=x0;cx<=x1;cx++)for(let cz=z0;cz<=z1;cz++){
+      const slot=slotAt(cx,cz);if(slot<0)continue;
+      columns.push(cx+","+cz);
+      for(let k=y0;k<=y1;k++){
+        const i=slot*NY+k,key=cx+","+k+","+cz,token=navToken(cx,k,cz);
+        sections.push([key,token]);cache.set(key,token);
+        if(w.cache.get(key)===token){logicStats.cacheHits++;continue;}
+        const ptr=blockPage[i], ep=extPage[i],base=pageStamp[i]===0?mem[ptr]:mem.slice(ptr,ptr+4096),ext=ep===snapshotDefaults[0]?null:mem.slice(ep,ep+4096);
+        for(const bytes of [base,ext])if(bytes instanceof Uint8Array){transfer.push(bytes.buffer);logicStats.copyBytes+=bytes.byteLength;}
+        updates.push([key,token,base,ext]);
+      }
+    }
+    w.cache=cache;
+    return {msg:{kind:"search",id:job.id,epoch:job.epoch,from,to,tall:job.tall,bounds:[x0,x1,y0,y1,z0,z1],sections,updates,columns},transfer};
+  }
+  function pathValid(job) {
+    const m=job.mob;
+    return job.epoch===pathEpoch&&m.pathRequest===job&&!m.dying&&!m.gone&&!m.ride&&!m.rider&&awake(m.p)&&tallOf(m)===job.tall;
+  }
+  function syncPath(job) {
+    if(!pathValid(job))return;
+    const m=job.mob; m.pathRequest=null;logicStats.fallbacks++;
+    m.path=findPath(m.p,job.to,job.tall);m.pace=job.pace;m.stuck=0;
+  }
+  function goTo(m,to,pace,reason="wander") {
+    if(!pathOnline){m.pathRequest=null;pathQueue.delete(m);m.path=findPath(m.p,to,tallOf(m));m.pathReason=reason;m.pace=pace;m.stuck=0;return !!m.path;}
+    const old=m.pathRequest;
+    if(old&&old.reason===reason&&far(old.to,to)<2&&Math.abs(old.to[1]-to[1])<2&&clock-old.tick<14)return !!m.path;
+    if(m.pathReason!==reason)m.path=null;
+    m.pathReason=reason;
+    const job={id:++pathSerial,epoch:pathEpoch,mob:m,from:[...m.p],to:[...to],tall:tallOf(m),pace,reason,tick:clock};
+    if(pathQueue.size>=128&&!pathQueue.has(m)){const [other,stale]=pathQueue.entries().next().value;pathQueue.delete(other);if(other.pathRequest===stale)other.pathRequest=null;logicStats.discarded++;}
+    m.pathRequest=job;pathQueue.set(m,job);return !!m.path;
+  }
+  // 结果只在游戏刻边界应用；过期区块版本、转移世界、目标变化都不能覆盖新状态。
+  function pumpPaths() {
+    let budget=2;
+    if(pathWorkers.some(w=>(w.job||!w.ready)&&performance.now()-w.started>3000))stopPathWorkers();
+    for(const {job,data} of pathResults.splice(0)){
+      if(!pathValid(job)){if(job.mob.pathRequest===job)job.mob.pathRequest=null;logicStats.discarded++;continue;}
+      const m=job.mob, moved=far(m.p,job.from)>2.5;
+      const changed=data.used.some(([key,token])=>{const [cx,k,cz]=key.split(",").map(Number);return navToken(cx,k,cz)!==token;});
+      if(moved||changed){m.pathRequest=null;logicStats.discarded++;continue;}
+      if(data.clipped&&!data.path){if(budget-->0)syncPath(job);else {m.pathRequest=null;logicStats.discarded++;}continue;}
+      m.pathRequest=null;m.path=data.path;m.pace=job.pace;m.stuck=0;
+      // 若等待期间沿旧路向前走了一格，跳过已经经过的路点。
+      while(m.path?.length>1&&far(m.p,m.path[1])<far(m.p,m.path[0])&&Math.abs(m.p[1]-m.path[1][1])<1.2)m.path.shift();
+    }
+    if(!pathOnline){while(budget-->0){const job=nextPath();if(!job)break;syncPath(job);}return;}
+    // Worker 做完立即接下一份，而不是空等下一游戏刻；限制每刻派发数及主线程快照时间。
+    pathCredits=Math.min(8,Math.max(2,pathWorkers.length*4));pathCopyMs=0;dispatchPaths();
+  }
+  function nextPath(){
+      let best=null,score=Infinity,player=pos();
+      for(const [m,job] of pathQueue){
+        if(!pathValid(job)){pathQueue.delete(m);if(m.pathRequest===job)m.pathRequest=null;continue;}
+        const d=far(m.p,player)-(job.reason==="chase"?8:0)-Math.min(32,clock-job.tick)*2;
+        if(d<score){score=d;best=job;}
+      }
+      if(best)pathQueue.delete(best.mob);
+      return best;
+  }
+  function dispatchPaths(){
+    if(!pathOnline||!pathQueue.size||pathCredits<=0||pathCopyMs>=3)return;
+    for(const w of pathWorkers){
+      if(!w.ready||w.job||pathCredits<=0||pathCopyMs>=3)continue;
+      const job=nextPath();if(!job)break;
+      pathCredits--;
+      job.from=[...job.mob.p];
+      const begin=performance.now(),snap=capturePath(w,job);
+      pathCopyMs+=performance.now()-begin;
+      if(!snap){pathResults.push({job,data:{used:[],clipped:true,path:null}});continue;}
+      w.job=job;w.started=performance.now();logicStats.submitted++;
+      try{w.worker.postMessage(snap.msg,snap.transfer);}catch{stopPathWorkers();break;}
+    }
+  }
+
   // 找一个附近能站的随机位置；ok 可以再加条件
   function randomSpot(m, wide, high, ok = () => true) {
     for (let i = 0; i < 10; i++) {
@@ -7810,7 +7999,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const p = [center, a.p, b.p].find(([x, y, z]) => !blocked([x - w / 2, y, z - w / 2], [x + w / 2, y + h, z + w / 2]));
     if (!p) return false;
     // 先清除两只成体的求偶状态，同一刻也不会重复生成幼崽。
-    for (const m of [a, b]) { m.love = 0; m.breedRest = BREED_REST; m.mate = null; m.path = null; m.animalMode = null; animalMood(m); }
+    for (const m of [a, b]) { m.love = 0; m.breedRest = BREED_REST; m.mate = null; clearMobPath(m); m.animalMode = null; animalMood(m); }
     const saved = { baby: -GROW_TIME };
     if (a.kind === "sheep") saved.color = Math.random() < 0.5 ? a.color : b.color;
     spawnMob(a.kind, p, saved);
@@ -7828,7 +8017,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   // 目标按求偶、饲料、幼崽跟随排列；沿用现有寻路，分散重算间隔。
   function animalGoal(m, player) {
-    if (!isAnimal(m) || m.panic || m.ride || m.rider) { if (m.animalMode) { m.path = null; m.animalMode = null; } return false; }
+    if (!isAnimal(m) || m.panic || m.ride || m.rider) { if (m.animalMode) { clearMobPath(m); m.animalMode = null; } return false; }
     const due = !m.animalWait || --m.animalWait <= 0;
     if (due) m.animalWait = 12 + rnd(9);
     let mode = null, to = null, look = null, stop = 2.2;
@@ -7849,10 +8038,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       if (due) m.family = nearestAnimal(m, o => !o.baby, 10);
       if (m.family) { mode = "family"; to = m.family.p; look = mobEye(m.family); stop = 2; }
     }
-    if (!mode) { if (m.animalMode) m.path = null; m.animalMode = null; return false; }
+    if (!mode) { if (m.animalMode) clearMobPath(m); m.animalMode = null; return false; }
     gazeAt(m, look); if (m.kind === "sheep") m.eat = 0;
-    if (far(m.p, to) <= stop) m.path = null;
-    else if (due || m.animalMode !== mode) goTo(m, to, mode === "mate" ? 1.1 : 0.85);
+    if (far(m.p, to) <= stop) clearMobPath(m);
+    else if (due || m.animalMode !== mode) goTo(m, to, mode === "mate" ? 1.1 : 0.85, mode);
     m.animalMode = mode;
     return true;
   }
@@ -7873,8 +8062,9 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       m.seen = sees ? Math.max(0, m.seen) + 1 : Math.min(0, m.seen) - 1;
       if (target) gazeAt(m, myEye());
     } else m.chase = 0;
+    if (!target && m.pathRequest?.reason === "chase") clearMobPath(m);
     if (m.kind === "slime") return slimeThink(m, target && Math.abs(m.p[1] - s[1]) <= 4);
-    const repath = () => { if (--m.wait <= 0) { m.wait = 4 + rnd(7) + (gap > 16 ? 5 : 0); goTo(m, me3, 1); } };
+    const repath = () => { if (--m.wait <= 0) { m.wait = 4 + rnd(7) + (gap > 16 ? 5 : 0); goTo(m, me3, 1, "chase"); } };
     if ((m.kind === "zombie" || m.kind === "spider" || m.kind === "zombified_piglin") && target) {
       repath(); if (m.anger > 0) m.pace = 0.28 / 0.23;
       if (m.kind === "spider" && m.ground && gap > 2 && gap < 4 && !rnd(5)) {   // 扑过来
@@ -7888,7 +8078,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
         if (hurtPlayer(T.hit, T.why, m.p, false, true) && m.kind === "zombie" && m.fire > 0 && Math.random() < localLevel()[0] * 0.3) me.fire = Math.max(me.fire, 40 * Math.floor(localLevel()[0]));
       }
     } else if (m.kind === "skeleton" && target) {
-      if (gap < 15 && m.seen >= 20) { m.path = null; m.strafe++; } else { m.strafe = -1; repath(); }
+      if (gap < 15 && m.seen >= 20) { clearMobPath(m); m.strafe++; } else { m.strafe = -1; repath(); }
       if (m.strafe >= 20) { if (Math.random() < 0.3) m.side = !m.side; if (Math.random() < 0.3) m.back = !m.back; m.strafe = 0; }
       if (m.strafe >= 0) {
         if (gap * gap > 225 * 0.75) m.back = false; else if (gap * gap < 225 * 0.25) m.back = true;
@@ -7906,7 +8096,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       const lit = m.lit || target && gap < 3 || m.fuse > 0 && vulnerable() && gap <= 7 && seesMe(m);
       m.fuse = Math.max(0, m.fuse + (lit ? 1 : -1));
       if (m.fuse >= 30) { m.gone = true; explode([m.p[0], m.p[1] + 0.1, m.p[2]], 3, m); return null; }
-      if (lit) { m.path = null; return null; }
+      if (lit) { clearMobPath(m); return null; }
       if (target) repath();
     }
     const animalBusy = animalGoal(m, me3);
@@ -7918,14 +8108,14 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
         if (--m.eat === 4 && blockAt(...at) === 1) { breakDust(1, ...at); changeBlock(...at, 3); }
         return null;
       }
-      else if (m.ground && !rnd(1000) && blockAt(Math.floor(m.p[0]), Math.floor(m.p[1]) - 1, Math.floor(m.p[2])) === 1) { m.eat = 40; m.path = null; return null; }
+      else if (m.ground && !rnd(1000) && blockAt(Math.floor(m.p[0]), Math.floor(m.p[1]) - 1, Math.floor(m.p[2])) === 1) { m.eat = 40; clearMobPath(m); return null; }
     }
     // 猪和绵羊受伤后四处乱跑
-    if (m.panic > 0) { m.panic--; if (!m.path) { const to = randomSpot(m, 5, 4); if (to) goTo(m, to, 1.25); } }
+    if (m.panic > 0) { m.panic--; if (!m.path && !m.pathRequest) { const to = randomSpot(m, 5, 4); if (to) goTo(m, to, 1.25, "panic"); } }
     if (!target && !m.panic && !animalBusy) {
       // 骷髅白天躲到阴凉处
-      if (m.kind === "skeleton" && m.fire > 0 && daylight.dark < 4 && !m.path) { const to = randomSpot(m, 10, 3, (x, y, z) => !underSky(x, y, z)); if (to) goTo(m, to, 1); }
-      if (!m.path && m.idle < 100 && rnd(120) === 0) { const to = randomSpot(m, 10, 7); if (to) goTo(m, to, 1); }
+      if (m.kind === "skeleton" && m.fire > 0 && daylight.dark < 4 && !m.path && !m.pathRequest) { const to = randomSpot(m, 10, 3, (x, y, z) => !underSky(x, y, z)); if (to) goTo(m, to, 1, "shade"); }
+      if (!m.path && !m.pathRequest && m.idle < 100 && rnd(120) === 0) { const to = randomSpot(m, 10, 7); if (to) goTo(m, to, 1); }
       // 看看玩家，或者随便看看
       if (m.look > 0) { m.look--; gazeAt(m, m.lookAt ?? myEye(), 10 * DEG); }
       else if (rnd(50) === 0) {
@@ -8049,8 +8239,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (byPlayer && vulnerable() && m.kind === "zombified_piglin") rouse(m);
     if (byPlayer && m.kind === "spider") { m.angry = true; m.chase = 60; }
     if (from && hit === n) knock(m.v, power, from[0] - m.p[0], from[2] - m.p[2], m.ground);
-    if (!typeOf(m).range) { m.panic = 100; m.path = null; m.love = 0; m.mate = null; }
-    if (m.hp <= 0) { if (m.rider) letOff(m); m.dying = 1; m.path = null; mobLoot(m, shooter); if (m.byPlayer) dropXp([m.p[0], m.p[1] + 0.3, m.p[2]], typeOf(m).xp()); }
+    if (!typeOf(m).range) { m.panic = 100; clearMobPath(m); m.love = 0; m.mate = null; }
+    if (m.hp <= 0) { if (m.rider) letOff(m); m.dying = 1; clearMobPath(m); mobLoot(m, shooter); if (m.byPlayer) dropXp([m.p[0], m.p[1] + 0.3, m.p[2]], typeOf(m).xp()); }
     return true;
   }
   // 准星指着的生物：生存 3 格、创造 5 格内，而且比方块近
@@ -8460,6 +8650,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   function entityTick() {
     setTime(dayTime + 1);
+    pumpPaths();
     if (!difficulty) for (const m of mobs) if (typeOf(m).range) m.gone = true;   // 和平难度里怪物直接消失
     for (const m of [...mobs]) {
       if (m.gone) continue;
@@ -8482,6 +8673,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     for (const o of [...primed]) if (awake(o.p)) primedTick(o); else copyTo(o.prev, o.p);
     primed = primed.filter(o => !o.gone);
     puffTick(); jukeTick(); lidTick(); artTick(); plateTick(); oreSteps(); spawnerTick(); torchTick(); spawnTick();
+    dispatchPaths();
   }
 
   // ==== 门、梯子、铁轨 ====
@@ -8776,7 +8968,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const area = cartBox(c, 0.2), fast = v[0] * v[0] + v[2] * v[2] > 0.01 || c.bump && before > 0.01;
     if (fast) {
       gridMobs();
-      for (const m of Array.from(entHit.subarray(0, nearBox(area)), n => mobs[n])) if (!m.dying && !m.gone && !m.ride) { if (c.cargo || c.rider || m.rider) pushCart(c, m); else { c.rider = m; m.ride = c; m.path = null; } }
+      for (const m of Array.from(entHit.subarray(0, nearBox(area)), n => mobs[n])) if (!m.dying && !m.gone && !m.ride) { if (c.cargo || c.rider || m.rider) pushCart(c, m); else { c.rider = m; m.ride = c; clearMobPath(m); } }
       if (ride !== c && !me.dead && !flying && overlaps(area, playerBox())) pushCart(c, "me");
     }
     for (const o of carts) if (o !== c && !o.gone && overlaps(area, cartBox(o))) pushCart(o, c);
@@ -9817,7 +10009,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const [lo, hi] = cartBox(c), area = [[lo[0] - 0.2, lo[1] + 0.01, lo[2] - 0.2], [hi[0] + 0.2, hi[1] - 0.01, hi[2] + 0.2]];
     gridMobs();
     for (const m of Array.from(entHit.subarray(0, nearBox(area)), n => mobs[n])) if (!m.dying && !m.gone && !m.ride) {
-      if (c.rider !== "me" && c.seats.length < 2 && typeOf(m).w < BOAT_W * 2) { c.seats.push(m); c.rider = c.seats[0]; m.ride = c; m.path = null; } else if (m.p[1] <= p[1] + 0.01) pushCart(c, m);
+      if (c.rider !== "me" && c.seats.length < 2 && typeOf(m).w < BOAT_W * 2) { c.seats.push(m); c.rider = c.seats[0]; m.ride = c; clearMobPath(m); } else if (m.p[1] <= p[1] + 0.01) pushCart(c, m);
     }
     if (ride !== c && !me.dead && !flying && overlaps(area, playerBox()) && state()[1] <= p[1] + 0.01) pushCart(c, "me");
     for (const o of carts) if (o !== c && !o.gone && overlaps(area, cartBox(o))) pushCart(o, c);
@@ -11567,10 +11759,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   let data = null;
   try { data = JSON.parse(localStorage.getItem(SAVE_KEY)); } catch {}
   if (!data) try { const id = localStorage.getItem(ID_KEY); if (id) data = await worldStore(s => s.get(id)) ?? null; } catch {}
-  startGrowing(); startCulling();
+  startGrowing(); startCulling(); startPathWorkers();
   try { newWorld(data); } catch { newWorld(); }
   addEventListener("pagehide", save);
-  window.__game = { get terrainStats() { return {...terrainStats, regions:regions.size, growing:growing.size, uploadRate:uploads.rate, frameCpuMs:lastCpuFrame, workBudgetMs:frameHeadroom}; }, wasm, walk, state, get drops() { return drops; }, get mining() { return mining; }, get fov() { return opt.fov * fovMod; }, hand, step: n => { while (n--) gameTick(); renderPos = pos(); }, get tileSize() { return tiles.width; }, openInv, closeInv, drawInv, BLOCKS, TABS, get carried() { return carried; }, get creative() { return creative; }, set creative(v) { creative = v; }, get tab() { return tab; }, get store() { return store; }, items, pickBlock, get sprinting() { return sprint; }, place, get inv() { return inv; }, look: (y, p) => { yaw = y; pitch = p; }, view: v => { view = v; }, get bodyYaw() { return bodyYaw; } };
+  window.__game = { get logicStats() { return {...logicStats, workers:pathWorkers.length, ready:pathWorkers.filter(w=>w.ready).length, queued:pathQueue.size, busy:pathWorkers.filter(w=>w.job).length}; }, get terrainStats() { return {...terrainStats, regions:regions.size, growing:growing.size, uploadRate:uploads.rate, frameCpuMs:lastCpuFrame, workBudgetMs:frameHeadroom}; }, wasm, walk, state, get drops() { return drops; }, get mining() { return mining; }, get fov() { return opt.fov * fovMod; }, hand, step: n => { while (n--) gameTick(); renderPos = pos(); }, get tileSize() { return tiles.width; }, openInv, closeInv, drawInv, BLOCKS, TABS, get carried() { return carried; }, get creative() { return creative; }, set creative(v) { creative = v; }, get tab() { return tab; }, get store() { return store; }, items, pickBlock, get sprinting() { return sprint; }, place, get inv() { return inv; }, look: (y, p) => { yaw = y; pitch = p; }, view: v => { view = v; }, get bodyYaw() { return bodyYaw; } };
   $("msg").textContent = "";
   openScreen("title");
   getPackingWorkers();
