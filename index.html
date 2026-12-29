@@ -2109,7 +2109,31 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
     drop(key) { const [x, , z] = key.split(","); this.near.get(`${x >> 4},${z >> 4}`)?.delete(key); return this.delete(key); }
   }
-  let seed, slot = 0, edits = new Edits();
+  let seed, worldSeeds, slot = 0, edits = new Edits();
+  // 种子以十进制字符串存档，避免 JSON Number 在 53 位以上丢精度。
+  // 旧存档的 32 位数字保持完全相同的随机流。
+  function mix64(value) {
+    let n = BigInt.asUintN(64, value);
+    n = BigInt.asUintN(64, (n ^ (n >> 30n)) * 0xBF58476D1CE4E5B9n);
+    n = BigInt.asUintN(64, (n ^ (n >> 27n)) * 0x94D049BB133111EBn);
+    return n ^ (n >> 31n);
+  }
+  function seedStreams(value) {
+    const n = BigInt.asUintN(64, BigInt(value)), low = v => Number(BigInt.asUintN(32, v));
+    if (typeof value === "number" || n <= 0xFFFFFFFFn) {
+      const old = low(n);
+      return { terrain: old, ores: old, nether: old, wide: null };
+    }
+    // 混合是 64 位可逆变换；把两个独立的 32 位半部交给地形及矿脉，
+    // 下界和区块装饰使用另外的域，不能把整个世界退化成单一 32 位种子。
+    const mixed = mix64(n ^ 0x9E3779B97F4A7C15n);
+    return { terrain: low(mixed), ores: low(mixed >> 32n), nether: low(mix64(n ^ 0xD1B54A32D192ED03n)), wide: n };
+  }
+  function randomSeed() {
+    const words = new Uint32Array(2);
+    crypto.getRandomValues(words);
+    return BigInt.asIntN(64, (BigInt(words[0]) << 32n) | BigInt(words[1])).toString();
+  }
   // 9 格物品栏：每格 null 或 { b: 方块, n: 数量 }。extra 存放旧存档里装不下的部分
   let store = Array(27).fill(null);  // 物品栏里的 27 格
   let armor = Array(4).fill(null);   // 穿着的盔甲：头、胸、腿、脚
@@ -2239,7 +2263,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   function chunkGrower(wasm, env, views) {
     const { W, H, D, MINY, MAXY, SEA, BEDROCK, SAND, GRAVEL, LOG, LEAVES, WATER, LAVA, SAPLING, CLAY, RAW_CACTUS, RAW_CANE, RAW_PUMPKIN, NETHERRACK, FIRE, RAW_GLOW, RAW_SANDSTONE, RAW_BIRCH, RAW_SPRUCE, kinds } = env;
     const opaqueId = b => !!(kinds[b] & 1), isFluid = b => !!(kinds[b] & 2), isLog = b => !!(kinds[b] & 4), isLeaves = b => !!(kinds[b] & 8), isFlower = b => !!(kinds[b] & 16);
-    let seed = 0, gen = 0, core = false;   // core：有没有旧世界原来的 128x128 格
+    let seed = 0, oreSeed = 0, netherSeed = 0, wideSeed = null, gen = 0, core = false;   // core：有没有旧世界原来的 128x128 格
     // 普通橡树（原版 straight_trunk_placer 4+2、blob_foliage_placer 半径 2 高 3）：先查空间，不够就不长
     function growOak(x, y, z, rand, get, set, log = LOG, leaf = LEAVES, base = 4, wide = 0) {   // 白桦也是这个样子，只是高一格；沼泽里的（wide = 1）更高、树冠宽一格，能长在水里
       const height = base + Math.floor(rand() * (3 + wide)), soft = b => !b || wide && isFluid(b) || b === SAPLING || isFlower(b) || isLeaves(b);
@@ -2369,8 +2393,14 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       }
     }
     const chunkRand = (cx, cz, salt) => {
-      let n = Math.imul(cx, 0x4F9939F5) ^ Math.imul(cz, 0x1EF1565B) ^ Math.imul(seed ^ salt, 0x297A2D39);
-      n = Math.imul(n ^ n >>> 15, 0x2C1B3C6D); n = (n ^ n >>> 13) >>> 0;
+      let n;
+      if (wideSeed === null) {
+        n = Math.imul(cx, 0x4F9939F5) ^ Math.imul(cz, 0x1EF1565B) ^ Math.imul(seed ^ salt, 0x297A2D39);
+        n = Math.imul(n ^ n >>> 15, 0x2C1B3C6D); n = (n ^ n >>> 13) >>> 0;
+      } else {
+        const key = BigInt(cx) * 0x9E3779B185EBCA87n + BigInt(cz) * 0xC2B2AE3D27D4EB4Fn + BigInt(salt) * 0x165667B19E3779F9n;
+        n = Number(BigInt.asUintN(32, mix64(wideSeed ^ mix64(key))));
+      }
       return () => { n = n + 0x6D2B79F5 >>> 0; let t = Math.imul(n ^ n >>> 15, 1 | n); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
     };
     const inCore = (cx, cz) => core && cx >= 0 && cz >= 0 && cx < W / 16 && cz < D / 16;
@@ -2403,7 +2433,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       const rooms = gen >= 12 ? findDungeons(cx, cz, get) : [];
       for (const [x0, y0, z0, cells] of lakes) for (const c of cells) set(x0 + (c & 15), y0 + (c >> 8), z0 + (c >> 4 & 15), c >> 8 < 4 ? LAVA : 0);
       // 矿脉（原版 OreFeature）：沿一条斜线放一串球，只替换石头。版本 5 的数量、大小和高度按原版，在 WASM 里放
-      if (tall) for (let c = cz - 1; c <= cz + 1; c++) for (let a = cx - 1; a <= cx + 1; a++) wasm.veins(seed, a, c, X, Z, N, low, high, 75, gen >= 11 ? 4 : gen >= 8 ? 3 : gen >= 7 ? 2 : caves);
+      if (tall) for (let c = cz - 1; c <= cz + 1; c++) for (let a = cx - 1; a <= cx + 1; a++) wasm.veins(oreSeed, a, c, X, Z, N, low, high, 75, gen >= 11 ? 4 : gen >= 8 ? 3 : gen >= 7 ? 2 : caves);
       else around(1, 0x22, (bx, bz, rand) => {
         for (const [count, b, size, low, high] of [[0.375, GRAVEL, 33, 2, 24], [2, 11, 17, 5, 28], [2, 12, 9, 2, 22], [0.625, 13, 9, 1, 11]])
           for (let n = Math.floor(count + rand()); n > 0; n--) {
@@ -2485,7 +2515,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     // 下界荒地：地形在 WASM 里生成，再加沙砾、熔岩泉、火、荧石和蘑菇（数量、高度按原版）
     function growNether(cx, cz) {
       const N = 80, layer = N * N, X = (cx - 2) * 16, Z = (cz - 2) * 16, A = views().area, SIX = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]], FLAT = [SIX[0], SIX[1], SIX[4], SIX[5]];
-      wasm.nether(seed, X, Z, N);
+      wasm.nether(netherSeed, X, Z, N);
       const get = (x, y, z) => x < X || z < Z || x >= X + N || z >= Z + N || y < 0 || y > 127 ? BEDROCK : A[y * layer + (z - Z) * N + x - X];
       const set = (x, y, z, b) => { if (x >= X && z >= Z && x < X + N && z < Z + N && y >= 0 && y < 128) A[y * layer + (z - Z) * N + x - X] = b; };
       const around = (salt, run) => { for (let c = cz - 1; c <= cz + 1; c++) for (let a = cx - 1; a <= cx + 1; a++) { const rand = chunkRand(a, c, salt), pick = n => Math.floor(rand() * n); run(rand, pick, () => a * 16 + pick(16), () => c * 16 + pick(16)); } };
@@ -2541,10 +2571,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       for (let i = -MINY << 8; i < 5 - MINY << 8; i++) if (fresh[i] === BEDROCK) fresh[i] = 2;
       const N = 48, X = (cx - 1) * 16, Z = (cz - 1) * 16;
       wasm.depths(seed, X, Z, N, N);
-      for (let c = cz - 1; c <= cz + 1; c++) for (let a = cx - 1; a <= cx + 1; a++) wasm.veins(seed, a, c, X, Z, N, MINY, 0, -1, 0);
+      for (let c = cz - 1; c <= cz + 1; c++) for (let a = cx - 1; a <= cx + 1; a++) wasm.veins(oreSeed, a, c, X, Z, N, MINY, 0, -1, 0);
       wasm.take(N, 16, 16, MINY, 0);
     }
-    return { growOak, chunkRand, inCore, growChunk, growDepths, use: (s, g, c, d) => { seed = s; gen = g; core = c; dim = d; } };
+    return { growOak, chunkRand, inCore, growChunk, growDepths, use: (s, g, c, d) => { seed = s.terrain; oreSeed = s.ores; netherSeed = s.nether; wideSeed = s.wide; gen = g; core = c; dim = d; } };
   }
   const growEnv = { W, H, D, MINY, MAXY, SEA: 16, BEDROCK, SAND, GRAVEL, LOG, LEAVES, WATER, LAVA, SAPLING, CLAY, RAW_CACTUS: 216, RAW_CANE: 217, RAW_PUMPKIN: 220, NETHERRACK, FIRE, RAW_GLOW: 219, RAW_SANDSTONE: 228, RAW_BIRCH: 236, RAW_SPRUCE: 239, kinds: Uint8Array.from({ length: 256 }, (_, b) => (b < 200 && opaqueId(b)) | isFluid(b) << 1 | (b >= 236 && b < 242 || isLog(b)) << 2 | (b >= 242 && b < 246 || isLeaves(b)) << 3 | isFlower(b) << 4) };
   const grower = chunkGrower(wasm, growEnv, () => ({ area, fresh }));
@@ -2562,8 +2592,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
           self.postMessage({kind:"ready"});
         } else if(data.kind==="world") {
           world=data;
-          if(data.gen>=6){wasm.cave_cache(data.side);wasm.use_biomes(data.gen>=12?1:0);wasm.cave_seed(data.seed);}
-          grower.use(data.seed,data.gen,data.core,data.dim);
+          if(data.gen>=6){wasm.cave_cache(data.side);wasm.use_biomes(data.gen>=12?1:0);wasm.cave_seed(data.seeds.terrain);}
+          grower.use(data.seeds,data.gen,data.core,data.dim);
         } else if(data.kind==="grow"&&world&&data.serial===world.serial) {
           const t=performance.now();
           views().fresh.fill(0);
@@ -2587,7 +2617,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   function startGrowing() {
     try {
-      const url=URL.createObjectURL(new Blob([chunkGrower.toString()+"\n"+growWorkerMain.toString()+"\ngrowWorkerMain();"],{type:"text/javascript"}));
+      const url=URL.createObjectURL(new Blob([mix64.toString()+"\n"+chunkGrower.toString()+"\n"+growWorkerMain.toString()+"\ngrowWorkerMain();"],{type:"text/javascript"}));
       const w=growWorker=new Worker(url);
       URL.revokeObjectURL(url);
       w.onmessage=({data})=>{
@@ -2606,20 +2636,20 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   function tellGrower() {
     growSerial++;growing.clear();
     for(const a of arrivals.splice(0))freshBuffers.push(a.buffer);
-    if(growReady)growWorker.postMessage({kind:"world",serial:growSerial,seed,gen,dim,core:!!core,side:caveSide()});
+    if(growReady)growWorker.postMessage({kind:"world",serial:growSerial,seeds:worldSeeds,gen,dim,core:!!core,side:caveSide()});
   }
   let core = null;   // 旧世界原来的 128x128 格
   // 旧世界：整块按原来的方法重做一遍，一格不变
   function makeCore() {
-    wasm.terrain(seed, 0, 0, W, D, 0, H, 0, 0, -1);
+    wasm.terrain(worldSeeds.terrain, 0, 0, W, D, 0, H, 0, 0, -1);
     // 草皮下面铺 3 层泥土（最底层保持石头）
     const world = area, layer = W * D;
     // 旧世界的地形保持原样，只有本来就挖不动的最底层换成基岩
     if (gen < 2) for (let i = layer; i < layer * 5; i++) if (world[i] === BEDROCK) world[i] = 2;
     for (let i = layer; i < world.length; i++) if (world[i] === 1)
       for (let k = 1; k <= 3 && i - k * layer >= layer; k++) if (world[i - k * layer] === 2) world[i - k * layer] = 3;
-    if (gen >= 2) addFluids(world, seed);
-    if (gen >= 3) addNature(world, seed);
+    if (gen >= 2) addFluids(world, worldSeeds.terrain);
+    if (gen >= 3) addNature(world, worldSeeds.terrain);
     return world.slice(0, W * H * D);
   }
   // 载入一个区块，内存不够时返回 false。流体的计时不存档，改动过的地方每格重新排一次；已经稳定的不会有变化
@@ -2796,13 +2826,14 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     setDim(data?.dim === 1 ? 1 : 0); dims = data?.dims ?? {}; warp = null; portalTime = portalGlow = portalWait = 0; drawPortalView();
     spawnAt = Array.isArray(data?.spawnAt) && data.spawnAt.every(Number.isFinite) ? data.spawnAt : null; bobber = null; hushAll();
     gen = data?.seed === undefined ? 12 : data.gen ?? 1;
-    seed = data?.seed ?? (Math.random() * 1e9) >>> 0;
+    seed = data?.seed ?? randomSeed();
+    worldSeeds = seedStreams(seed);
     for (const c of [...loaded]) unloadChunk(c);
     fitSlots();
     wasm.use_biomes(gen >= 12 ? 1 : 0);
-    if (gen >= 6) wasm.cave_seed(seed);
+    if (gen >= 6) wasm.cave_seed(worldSeeds.terrain);
     core = gen < 4 && !dim ? makeCore() : null;
-    grower.use(seed, gen, !!core, dim); tellGrower();
+    grower.use(worldSeeds, gen, !!core, dim); tellGrower();
     edits = new Edits(); spawners.clear();
     for (const [key, b] of data?.edits ?? []) edits.put(key, b >= GLOWSTONE && b < PORTAL ? b - (b & 255) : b);   // 以前的版本会误改荧石、南瓜的状态
     const stale = b => b > 5 && !data?.gen;  // 没写地形版本的旧存档里，6 号以后可能是曾经加过又去掉的方块
@@ -4559,14 +4590,18 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     addEventListener("mousemove", e => { if (anchor === null) return; const i = place(e); el.setSelectionRange(Math.min(i, anchor), Math.max(i, anchor), i < anchor ? "backward" : "forward"); redraw(); });
     addEventListener("mouseup", () => { anchor = null; });
   }
-  // 种子的规则和原版相同：留空随机，整数直接用，其余文字取 Java 的字符串哈希。这个游戏的地形只用低 32 位
+  // 留空随机，数字为完整的有符号 64 位整数，文字仍沿用旧版字符串哈希。
   function parseSeed(text) {
     text = text.trim();
-    if (!text) return (Math.random() * 2 ** 32) >>> 0;
-    if (/^[+-]?\d+$/.test(text)) { const n = BigInt(text.replace("+", "")); if (BigInt.asIntN(64, n) === n) return Number(BigInt.asUintN(32, n)); }
+    if (!text) return randomSeed();
+    if (/^[+-]?\d+$/.test(text)) {
+      const n = BigInt(text);
+      if (BigInt.asIntN(64, n) !== n) throw new RangeError("数字种子必须在 -9223372036854775808 到 9223372036854775807 之间。");
+      return n.toString();
+    }
     let hash = 0;
     for (let i = 0; i < text.length; i++) hash = Math.imul(hash, 31) + text.charCodeAt(i) | 0;
-    return hash >>> 0;
+    return String(hash >>> 0);
   }
   const menuButtons = [...$("menu").querySelectorAll("button")];
   // 编辑告示牌：四个透明的输入框叠在四行字上，每行最宽 90 个 GUI 像素
@@ -5161,7 +5196,9 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const name = $("worldName").value.trim() || NEW_NAME, base = folderName(name), used = new Set(worlds.map(w => w.dir.toLowerCase()));
     let dir = base;
     for (let i = 1; used.has(dir.toLowerCase()); i++) dir = `${base} (${i})`;   // 文件夹重名时加编号
-    await switchWorld({ gen: 12, id: newId(), dir, name, seed: parseSeed($("worldSeed").value), mode: newCreative ? "creative" : "survival", difficulty: newLevel, commands: newCommands ?? newCreative });
+    let chosenSeed;
+    try { chosenSeed = parseSeed($("worldSeed").value); } catch (err) { say(err.message); return; }
+    await switchWorld({ gen: 12, id: newId(), dir, name, seed: chosenSeed, mode: newCreative ? "creative" : "survival", difficulty: newLevel, commands: newCommands ?? newCreative });
     enter();
   }, "浏览器存不下更多世界，没有创建。");
   $("yes").onclick = () => whileBusy(async () => { await deleteWorld(selected); selected = null; await openWorlds(); }, "没有删除成功。");
@@ -9648,13 +9685,14 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
 
   // ---- 史莱姆（原版 Slime）：蹦着走，死后分裂 ----
   const slimeSize = () => { let i = rnd(3); if (i < 2 && Math.random() < 0.5 * localLevel()[1]) i++; return 1 << i; };
-  // 史莱姆区块：和原版用同一个种子、同样的 Java 随机数，大约十个里有一个
+  // 史莱姆区块：旧种子沿用原来的随机流，新种子混合完整 64 位，大约十个里有一个
   const slimeLand = new Map();
   function slimeChunk(cx, cz) {
     const key = `${seed},${cx},${cz}`;
     if (!slimeLand.has(key)) {
       const M = (1n << 48n) - 1n, i = Math.imul;
-      let n = (BigInt(seed) + BigInt(i(i(cx, cx), 4987142)) + BigInt(i(cx, 5947611)) + BigInt(i(cz, cz)) * 4392871n + BigInt(i(cz, 389711)) ^ 987234911n ^ 0x5DEECE66Dn) & M, bits;
+      const slimeSeed = worldSeeds.wide === null ? BigInt(seed) : mix64(worldSeeds.wide ^ 0x94D049BB133111EBn);
+      let n = (slimeSeed + BigInt(i(i(cx, cx), 4987142)) + BigInt(i(cx, 5947611)) + BigInt(i(cz, cz)) * 4392871n + BigInt(i(cz, 389711)) ^ 987234911n ^ 0x5DEECE66Dn) & M, bits;
       do { n = n * 0x5DEECE66Dn + 0xBn & M; bits = Number(n >> 17n); } while (bits - bits % 10 + 9 > 0x7FFFFFFF);
       if (slimeLand.size > 4096) slimeLand.clear();
       slimeLand.set(key, bits % 10 === 0);
