@@ -29,7 +29,7 @@ enum { MINY = -64, TALL = 384, SEC = 16, NY = TALL / SEC, CHUNK = 256 * TALL, SL
 // 121 冰（有碰撞、半透明，光穿过时减 1，网格在 JS 里画）、122 雪块、123 黏土；124 只在网格里用：上面盖着雪的草方块
 // 80-95 立着的告示牌、96-99 墙上的告示牌（朝北南西东）：没有碰撞、不挡光，流体进不来
 enum { GRASS = 1, BEDROCK = 6, SAPLING = 8, LEAVES = 15, WATER = 16, LAVA = 32, FLUID_END = 48, PLACED_LEAVES = 50, GLASS = 51,
-       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, LADDER = 126, FIRE = 120, DOOR = 166, DOOR_UP = 182, RAIL = 190, RAIL_END = 200, DIAMOND_ORE = 109, CHEST = 130, CHEST_END = 142, FARM = 142, CROP = 150, CROP_END = 158, RED_ORE = 117, LIT_ORE = 118, CAGE = 119, ICE = 121, SNOW_BLOCK = 122, CLAY = 123, SNOWY = 124, WIDE = 200, WIDE_END = 247, LAPIS_ORE = 227, BIRCH_LEAVES = 242, SPRUCE_LEAVES = 244, CAKE = 246, PORTAL = 225, NETHERRACK = 78, GRAVEL = 10, CUBES = 219, GLOWSTONE = 219, PUMPKIN = 220, JACK = 221, SOUL_SAND = 79, WIRE_END = 215, SNOW = 215, CACTUS = 216, CANE = 217, FENCE = 218, STAIR = 200, STAIR_END = 202, IRON_DOOR = 202, LEVER = 203, BUTTON = 204, PLATE = 205, RED_TORCH = 207, WIRE = 209, LIT_FURNACE = 162, FURNACE_END = 166 };
+       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, LADDER = 126, FIRE = 120, DOOR = 166, DOOR_UP = 182, RAIL = 190, RAIL_END = 200, DIAMOND_ORE = 109, CHEST = 130, CHEST_END = 142, FARM = 142, CROP = 150, CROP_END = 158, RED_ORE = 117, LIT_ORE = 118, CAGE = 119, ICE = 121, SNOW_BLOCK = 122, CLAY = 123, SNOWY = 124, WIDE = 200, WIDE_END = 247, LAPIS_ORE = 227, SANDSTONE = 228, SAND = 9, BIRCH_LEAVES = 242, SPRUCE_LEAVES = 244, CAKE = 246, PORTAL = 225, NETHERRACK = 78, GRAVEL = 10, CUBES = 219, GLOWSTONE = 219, PUMPKIN = 220, JACK = 221, SOUL_SAND = 79, WIRE_END = 215, SNOW = 215, CACTUS = 216, CANE = 217, FENCE = 218, STAIR = 200, STAIR_END = 202, IRON_DOOR = 202, LEVER = 203, BUTTON = 204, PLATE = 205, RED_TORCH = 207, WIRE = 209, LIT_FURNACE = 162, FURNACE_END = 166 };
 enum { CLEAN = 0, DIRTY_LIGHT = 1, DIRTY_BLOCK = 2 };   // 段状态：只有光照变了 / 方块变了（要在当帧重建）
 enum { QUEUE = 1 << 18, TOUCHED = 1 << 18, HASH = 1 << 19 };
 
@@ -594,12 +594,39 @@ void EXPORT(cave_seed)(int seed) {
   for (int i = 0; i < 4096; i++) pools[i].ok = 0;
 }
 
-// 地表高度，和地形版本 5 完全一样
+// ---- 生物群系（地形版本 12 起）：温度、湿度、侵蚀度三张慢慢变化的图，按原版 1.18 起的表格挑。没有丛林、黑森林这些，用相近的代替 ----
+enum { PLAINS, FOREST, BIRCH_FOREST, TAIGA, SNOWY_PLAINS, SNOWY_TAIGA, DESERT, SAVANNA, SWAMP };
+static int biomes;   // 地形里有没有生物群系
+void EXPORT(use_biomes)(int on) { biomes = on; }
+static float climate(int x, int z, float scale, u32 salt) {
+  u32 s = ((u32)caveSeed ^ salt) * 2246822519u;
+  return noise(x, z, scale, s) * 0.62f + noise(x + 77, z - 31, scale * 0.43f, s + 668265263u) * 0.26f + noise(x, z, scale * 0.13f, s + 1274126177u) * 0.12f;
+}
+static float heatAt(int x, int z) { return climate(x, z, 400, 0x7E17); }
+static inline float ramp(float v) { return v <= 0 ? 0 : v >= 1 ? 1 : v * v * (3 - 2 * v); }
+// 有多像沼泽，0 到 1：地势平坦、不冷不热的地方
+static float swampy(int x, int z) {
+  float flat = (climate(x, z, 330, 0x5A3) - 0.62f) * 14;
+  if (flat <= 0) return 0;
+  float heat = heatAt(x, z), a = (heat - 0.32f) * 16, b = (0.58f - heat) * 16;
+  return ramp(flat < a ? flat < b ? flat : b : a < b ? a : b);
+}
+int EXPORT(biome_at)(int x, int z) {
+  if (!biomes) return PLAINS;
+  static const u8 TABLE[5][5] = {
+    { SNOWY_PLAINS, SNOWY_PLAINS, SNOWY_PLAINS, SNOWY_TAIGA, SNOWY_TAIGA }, { PLAINS, PLAINS, FOREST, TAIGA, TAIGA },
+    { PLAINS, PLAINS, FOREST, BIRCH_FOREST, FOREST }, { SAVANNA, SAVANNA, FOREST, FOREST, FOREST }, { DESERT, DESERT, DESERT, DESERT, DESERT } };
+  if (swampy(x, z) > 0.5f) return SWAMP;
+  float heat = heatAt(x, z), damp = climate(x, z, 300, 0x3D9B);
+  return TABLE[heat < 0.305f ? 0 : heat < 0.42f ? 1 : heat < 0.56f ? 2 : heat < 0.68f ? 3 : 4][damp < 0.35f ? 0 : damp < 0.46f ? 1 : damp < 0.54f ? 2 : damp < 0.64f ? 3 : 4];
+}
+// 地表高度，和地形版本 5 完全一样；沼泽压平到水面上下
 static int surfaceTop(int x, int z) {
   u32 s = (u32)caveSeed * 2246822519u;
   float h = noise(x, z, 13.0f, s + 2246822519u) * 5.0f;
   h = noise(x, z, 34.0f, s) * 14.0f + h;
   h = noise(x, z, 6.0f, s + 198677742u) * 1.5f + h;
+  if (biomes) { float wet = swampy(x, z); if (wet > 0) h += (5.2f + noise(x, z, 9.0f, s + 77u) * 4.2f - h) * wet; }
   return toInt(h) + 55;
 }
 // ---- 噪声洞穴：芝士、意面、面条和柱子。大于 0 是石头 ----
@@ -842,10 +869,18 @@ static const u8 *draftOf(int cx, int cz) {
   for (int b = -8; b <= 8; b++) for (int a = -8; a <= 8; a++) carveFrom(cx + a, cz + b);
   u32 s = (u32)caveSeed * 2246822519u;
   for (int k = 0; k < 256; k++) {
-    int x = cx * 16 + (k & 15), z = cz * 16 + (k >> 4), top = tops[k], soil = noise(x, z, 11.0f, s + 2445500261u) <= 0.74f, thick = 0;
+    int x = cx * 16 + (k & 15), z = cz * 16 + (k >> 4), top = tops[k], soil = biomes || noise(x, z, 11.0f, s + 2445500261u) <= 0.74f, thick = 0;
     for (int y = top + 1; y <= SURF_SEA; y++) draft[(y - LOW) * 256 + k] = WATER;
     // 露出来的地面：离地表 8 格以内才有草皮，下面 3 层泥土；水下是泥土
-    for (int y = top; soil && y >= top - 11; y--) {
+    int dry = biomes && biome_at(x, z) == DESERT;   // 沙漠：3 到 4 格沙子（悬空的地方是砂岩），下面几格砂岩
+    if (dry) for (int y = top, n = 0, most = 4 + (int)(noise(x, z, 7.0f, s + 99u) * 6); y >= top - 24; y--) {
+      u8 *cell = &draft[(y - LOW) * 256 + k];
+      if (*cell != 2) { n = 0; continue; }
+      if (!n && y < top - 8) break;
+      if (n < 4) *cell = cell[-256] && !fluid(cell[-256]) ? SAND : SANDSTONE; else if (n < 4 + most) *cell = SANDSTONE;
+      n++;
+    }
+    for (int y = top; soil && !dry && y >= top - 11; y--) {
       u8 *cell = &draft[(y - LOW) * 256 + k];
       if (*cell != 2) { thick = 0; continue; }
       if (!thick) { if (y < top - 8) break; *cell = cell[256] ? 3 : 1; thick = 1; }
