@@ -3460,6 +3460,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   // 全部粒子写进同一个缓冲区，一次画完；缓冲区不够时翻倍，之后一直沿用
   let dustBuf = null, dustData = new Float32Array(0);
   function buildDust(part, cam, f) {
+    const { dust } = renderSnapshot.entities;
     if (!dust.length) return 0;
     if (dustData.length < dust.length * 8) {
       const cap = Math.max(512, 2 ** Math.ceil(Math.log2(dust.length)));
@@ -3733,7 +3734,46 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const inWorld = (x, y, z) => cellAt(x, y, z) >= 0;   // 在世界的高度内，而且那个区块已经载入
   const wideAt = (sec, k) => { const b = mem[blockPage[sec] + k]; return b < 200 ? b : WIDE + (b - 200 << 8) + mem[extPage[sec] + k]; };
   const blockAt = (x, y, z) => { const i = cellAt(x, y, z); return i >= 0 ? wideAt(i >> 12, i & 4095) : slotAt(x >> 4, z >> 4) >= 0 ? 0 : 2; };  // 还没载入的地方当作实心，上下是空的
-  const fluidTicks = new Map();  // 格子编号 -> 到期的刻
+  // 逻辑专用定时队列：按到期刻分桶，不必每刻遍历未来的所有格子。
+  // 保留 Map 的插入顺序（包括重新设定已有格子的到期刻），使红石/流体更新顺序不变。
+  class ScheduledTicks extends Map {
+    constructor() { super(); this.buckets = new Map(); this.order = new Map(); this.serial = 0; }
+    set(key, tick) {
+      if (this.has(key)) {
+        const old = this.get(key);
+        if (old === tick) return this;
+        this.removeBucket(key, old);
+      } else this.order.set(key, this.serial++);
+      let bucket = this.buckets.get(tick);
+      if (!bucket) this.buckets.set(tick, bucket = new Set());
+      bucket.add(key);
+      return super.set(key, tick);
+    }
+    removeBucket(key, tick) {
+      const bucket = this.buckets.get(tick);
+      bucket.delete(key);
+      if (!bucket.size) this.buckets.delete(tick);
+    }
+    delete(key) {
+      if (!this.has(key)) return false;
+      this.removeBucket(key, this.get(key)); this.order.delete(key);
+      return super.delete(key);
+    }
+    clear() { super.clear(); this.buckets.clear(); this.order.clear(); this.serial = 0; }
+    due(now) {
+      const ready = [];
+      let count = 0;
+      for (const [tick, keys] of this.buckets) if (tick <= now) { ready.push([tick, keys]); count += keys.size; }
+      if (!count) return [];
+      // 大多数任务同时到期时，直接顺序扫描比排序更省；稀疏到期时仅访问到期的桶。
+      if (count * 2 >= this.size) return [...this].filter(([, tick]) => tick <= now);
+      const rows = [];
+      for (const [tick, keys] of ready) for (const key of keys) rows.push([key, tick]);
+      rows.sort((a, b) => this.order.get(a[0]) - this.order.get(b[0]));
+      return rows;
+    }
+  }
+  const fluidTicks = new ScheduledTicks();  // 格子编号 -> 到期的刻
   let clock = 0;
   function schedule(x, y, z, b, delay = RULES[kindOf(b)].delay) {
     const i = cellAt(x, y, z);
@@ -3743,6 +3783,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (!inWorld(x, y, z)) return;   // 流进虚空就没了
     const old = blockAt(x, y, z);
     if (old === SAPLING) grown.delete(`${x},${y},${z}`);
+    if (isSign(old) && !isSign(b)) signs.delete(`${x},${y},${z}`);
     wasm.set_block(x, y, z, b);
     edits.put(`${x},${y},${z}`, b);
     notify(x, y, z);
@@ -3972,13 +4013,12 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   function fluidTick() {
     clock++;
     burnTick();
-    const due = [];
-    for (const [i, t] of fluidTicks) if (t <= clock) due.push(i);
+    const due = fluidTicks.due(clock).map(([i]) => i);
     for (const i of due) fluidTicks.delete(i);
     for (const i of due) flow(...cellPos(i));
   }
   // ---- 沙子和沙砾：下面空了 2 刻后变成下落的实体，落稳后变回方块；落点被植物占着时掉落成物品 ----
-  const fallTicks = new Map();
+  const fallTicks = new ScheduledTicks();
   let falling = [];
   const openBelow = (x, y, z) => { const b = blockAt(x, y - 1, z); return !b || isFluid(b) || b === FIRE || isSnow(b); };
   function fallTick() {
@@ -4002,8 +4042,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       else if (f.time > 600 || (f.time > 100 && (f.y <= MINY || f.y > MAXY))) { f.done = true; dropLoot(f.b, f.x, y, f.z); }
     }
     falling = falling.filter(f => !f.done);
-    for (const [i, t] of [...fallTicks]) {
-      if (t > clock) continue;
+    for (const [i] of fallTicks.due(clock)) {
       fallTicks.delete(i);
       const [x, y, z] = cellPos(i), b = blockAt(x, y, z);
       if (!falls(b) || !openBelow(x, y, z)) continue;
@@ -6348,7 +6387,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       const lift = Math.sin((1 - (1 - swing) ** 4) * Math.PI), reach = Math.sin(swing * Math.PI) * -(headX - 0.7) * 0.75;
       arm.x -= lift * 1.2 + reach; arm.y += twist * 2; arm.z += Math.sin(swing * Math.PI) * -0.4;
     }
-    if (ride) { legR.x = legL.x = -1.4137167; legR.y = 0.31415927; legL.y = -0.31415927; legR.z = 0.07853982; legL.z = -0.07853982; armR.x -= Math.PI / 5; armL.x -= Math.PI / 5; }
+    if (pose.riding) { legR.x = legL.x = -1.4137167; legR.y = 0.31415927; legL.y = -0.31415927; legR.z = 0.07853982; legL.z = -0.07853982; armR.x -= Math.PI / 5; armL.x -= Math.PI / 5; }
     if (pulling) {   // 双臂举平瞄准
       const left = !!pulling.off !== lefty, side = left ? -1 : 1, [near, away] = left ? [armL, armR] : [armR, armL];
       near.x = away.x = -Math.PI / 2 + headX; near.y = side * -0.1 + headY; away.y = side * (0.1 + 0.4) + headY; near.z = away.z = 0;
@@ -6399,7 +6438,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const inSight = (p, size, cam) => far(p, cam) < Math.min(video.view * 16, size * 64 * video.entity / 100);
   function buildDrops(cam) {
     lumpBatch.n = flatLoose.n = 0;
-    const t = acc / TICK;
+    const t = acc / TICK, { falling, drops } = renderSnapshot.entities;
     for (const f of falling) if (inSight([f.x, f.y, f.z], 0.98, cam)) {
       const y = f.prev + (f.y - f.prev) * t;
       if (!entityVisible([f.x+0.5,y,f.z+0.5],cam,0.8,1)) continue;
@@ -6999,7 +7038,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       if (view === 2) { f = f.map(v => -v); r = r.map(v => -v); }
     }
     // 行走镜头晃动，按原版 bobView：先平移，再绕 z、x 微转
-    const pose=renderSnapshot,part=acc/TICK,b=opt.bob?pose.prevBob+(pose.bob-pose.prevBob)*part:0;
+    const pose=renderSnapshot,mining=pose.mining,part=acc/TICK,b=opt.bob?pose.prevBob+(pose.bob-pose.prevBob)*part:0;
     const step=-(pose.bobDist+(pose.bobDist-pose.prevDist)*part)*Math.PI;
     const bobPose = tiltPose(part).move(Math.sin(step) * b * 0.5, -Math.abs(Math.cos(step) * b), 0)
       .rotZ(Math.sin(step) * b * 3 * DEG).rotX(Math.abs(Math.cos(step - 0.2) * b) * 5 * DEG);
@@ -7028,12 +7067,12 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       m[42] = raw / (4 - 3 * raw);
       m[43] = Math.max(0, Math.min(1, (cam[1] - MINY) / 32)) ** 2;   // 离世界底部不到 32 格时，雾和天空越来越黑（原版普通世界的规则）
       m[27] = gen >= 5 ? 192.33 : 150;   // 云的高度：原版是 192.33；旧世界地面低，保持原来的高度
-      m.set(fluidAnim.map(a => a[clock % a.length]), 44);
+      m.set(fluidAnim.map(a => a[pose.clock % a.length]), 44);
       m.set([g1 / r1, b1 / r1, -renderYaw / DEG / 64, -pitch / DEG / 64, video.view * 16, video.bright / 100, video.clouds, video.cloudFar * 16], 48);
       m[31] = video.leaves ? 0 : 1;
       m[72] = video.fade / 20;
       // 天空色、雾色、日月；朝着朝霞或晚霞看时，雾也染上颜色
-      m.set(extraAnim.map(a => a[clock % a.length]), 73);
+      m.set(extraAnim.map(a => a[pose.clock % a.length]), 73);
       const { day, turn, shine, stars, dawn, dawnColor, moon } = daylight, a = turn * Math.PI * 2, sunX = -Math.sin(a);
       let fog = [192 / 255 * (day * 0.94 + 0.06), 216 / 255 * (day * 0.94 + 0.06), day * 0.91 + 0.09];
       const face = dawn * Math.max(0, f[0] * Math.sign(sunX));
@@ -7069,7 +7108,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
     const looseCount = buildDrops(cam);
     buildEntities(part, cam, r, up);
-    if (bobber) drawBobber(part, cam, r, up, f, [r, up]);
+    if (pose.entities.bobber) drawBobber(part, cam, r, up, f, [r, up]);
     const dustCount = buildDust(part, cam, f);
     // 手始终用 70 度视野画，疾跑拉宽视野时不变形
     const keep = th / Math.tan(35 * DEG);
@@ -8688,6 +8727,11 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     for (const o of [...primed]) if (awake(o.p)) primedTick(o); else copyTo(o.prev, o.p);
     primed = primed.filter(o => !o.gone);
     puffTick(); jukeTick(); lidTick(); artTick(); plateTick(); oreSteps(); spawnerTick(); torchTick(); spawnTick();
+    // 清理失效的告示牌属于世界逻辑，不应在 GPU 提交前修改存档数据。
+    for (const key of signs.keys()) {
+      const cell = key.split(",").map(Number);
+      if (cellAt(...cell) >= 0 && !isSign(blockAt(...cell))) signs.delete(key);
+    }
     dispatchPaths();
   }
 
@@ -9679,10 +9723,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   // 浮标和鱼线。鱼线从手里的竿头垂到浮标
   function drawBobber(t, cam, r, up, f, face3) {
-    const b = bobber, p = mixTo(b.prev, b.p, t), lit = levelsAt(...p), side = b.off !== !!opt.hand ? -1 : 1;
+    const pose = renderSnapshot, b = pose.entities.bobber, p = mixTo(b.prev, b.p, t), lit = levelsAt(...p), side = b.off !== !!opt.hand ? -1 : 1;
     sprite(mobMesh, p, 0.25, [16, 32, 8], hiLayer(CHICKEN_LAYER), face3, lit);
     let from;
-    if (view) { const a = prevBody + wrap(bodyYaw - prevBody) * t, fw = [Math.sin(a), -Math.cos(a)]; from = [renderPos[0] + fw[0] * 0.8 - fw[1] * 0.35 * side, renderPos[1] + eyeHeight() - (crouch ? 0.6375 : 0.45), renderPos[2] + fw[1] * 0.8 + fw[0] * 0.35 * side]; }
+    if (view) { const a = pose.prevBody + wrap(pose.bodyYaw - pose.prevBody) * t, fw = [Math.sin(a), -Math.cos(a)]; from = [renderPos[0] + fw[0] * 0.8 - fw[1] * 0.35 * side, renderPos[1] + pose.eyeHeight - (pose.crouch ? 0.6375 : 0.45), renderPos[2] + fw[1] * 0.8 + fw[0] * 0.35 * side]; }
     else {
       const wide = canvas.width / canvas.height, tan = Math.tan(35 * DEG), k = Math.sqrt(swingAt(t)), a = Math.sin(k * Math.PI);
       const q = new Pose().rotX(a * 0.7 * -1).rotY(a * 0.5).at(0.525 * tan * wide * 0.6857 * side, -0.1 * tan * 0.6857, -0.6857);
@@ -10210,7 +10254,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
 
   // ---- 过几刻再看的：红石火把 2 刻，石头按钮和压力板 20 刻 ----
-  const redTicks = new Map();   // 格子编号 -> 到期的刻
+  const redTicks = new ScheduledTicks();   // 格子编号 -> 到期的刻
   const later = (x, y, z, n) => { const i = cellAt(x, y, z); if (i >= 0 && !redTicks.has(i)) redTicks.set(i, clock + n); };
   const burnouts = new Map();   // 红石火把最近熄灭的时刻：60 刻里灭 8 次就烧坏
   const torchFed = (b, x, y, z) => { const d = redTorchBack(b); return signalFrom(...step6(x, y, z, d), d) > 0; };
@@ -10222,8 +10266,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   function setRed(x, y, z, b) { changeBlock(x, y, z, b); }
   function redTick() {
-    for (const [i, due] of [...redTicks]) {
-      if (due > clock) continue;
+    for (const [i] of redTicks.due(clock)) {
       const [x, y, z] = cellPos(i), b = blockAt(x, y, z), key = `${x},${y},${z}`;
       if (!awake([x, y, z])) { redTicks.set(i, clock + 1); continue; }
       redTicks.delete(i);
@@ -10346,7 +10389,12 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   function drawSpawner(key, o, t, view3) {   // 笼子里转着的小模型
     if (!o.kind) return;
     const c = key.split(",").map(Number), T = typeOf(o), big = Math.max(T.w, T.h);
-    if (!dolls[o.kind]) { const n = mobs.length; dolls[o.kind] = spawnMob(o.kind, [0, 0, 0], { size: 1, yaw: 0, prevYaw: 0, head: 0, prevHead: 0, color: "white" }); mobs.length = n; }
+    // 预览模型只有视觉字段，绝不调用逻辑的 spawnMob 或消耗随机数。
+    if (!dolls[o.kind]) {
+      const m = Object.fromEntries(renderFields.mobs.map(key => [key, 0]));
+      Object.assign(m, { kind: o.kind, color: "white", size: o.kind === "slime" ? 1 : undefined });
+      dolls[o.kind] = m;
+    }
     const m = dolls[o.kind];
     m.p = m.prev = [c[0] + 0.5, c[1] + 0.2, c[2] + 0.5];
     m.frame = new Pose().move(c[0] + 0.5, c[1] + 0.4, c[2] + 0.5).rotY((o.prev + (o.spin - o.prev) * t) * 10 * DEG).move(0, -0.2, 0).rotX(-30 * DEG).scale(0.53125 / Math.max(1, big)).rotY(Math.PI);
@@ -10715,7 +10763,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   // 身上的火：一层层往上缩小的火焰，正对镜头
   function flames(m, p, w, h, [r]) {
-    const k = w * 1.4, away = [r[2], 0, -r[0]], frame = Math.floor(clock / 2) % 16;
+    const k = w * 1.4, away = [r[2], 0, -r[0]], frame = Math.floor(renderSnapshot.clock / 2) % 16;
     let half = 0.5, y = 0, back = 0.3 - Math.floor(h / k) * 0.02;
     for (let left = h / k, i = 0; left > 0; left -= 0.45, i++) {
       const at = (a, b) => [p[0] + (r[0] * a + away[0] * back) * k, p[1] + b * k, p[2] + (r[2] * a + away[2] * back) * k], u = frame % 4 / 4, v = Math.floor(frame / 4) / 4, [ua, ub] = i >> 1 & 1 ? [u + 0.25, u] : [u, u + 0.25];
@@ -10800,6 +10848,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
   }
   function buildShadows(t, cam) {
+    const { mobs, carts, drops, orbs, primed, falling } = renderSnapshot.entities;
     if (!video.shadows) return;
     for (const m of mobs) dropShadow(mixTo(m.prev, m.p, t), cam, m.size ? m.size * 0.25 : m.baby < 0 ? SHADOW[m.kind] * 0.5 : SHADOW[m.kind]);
     for (const c of carts) dropShadow(mixTo(c.prev, c.p, t), cam, c.boat ? 0.8 : 0.7);
@@ -10807,9 +10856,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     for (const o of orbs) dropShadow(mixTo(o.prev, o.p, t), cam, 0.15, 0.75);
     for (const o of primed) dropShadow(mixTo(o.prev, o.p, t), cam, 0.5);
     for (const f of falling) dropShadow([f.x + 0.5, f.prev + (f.y - f.prev) * t, f.z + 0.5], cam, 0.5);
-    if (view && !me.dead) dropShadow(renderPos, cam, 0.5);
+    if (view && !renderSnapshot.dead) dropShadow(renderPos, cam, 0.5);
   }
   function buildEntities(t, cam, r, up) {
+    const { mobs, carts, arrows, shots, fireballs, primed, orbs, puffs } = renderSnapshot.entities;
     drawnMobs = 0; shadowMesh.n = 0; buildShadows(t, cam);
     maskMesh.n = boxBatch.n = mobMesh.n = glowMesh.n = signMesh.n = fireMesh.n = 0;
     const view3 = [unit([r[0], 0, r[2]]), up], face3 = [r, up];
@@ -10838,7 +10888,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const near = [];
     for (const [key, o] of signs) {
       const c = key.split(",").map(Number);
-      if (!isSign(blockAt(...c))) { signs.delete(key); continue; }
+      if (!isSign(blockAt(...c))) continue;
       const d = far(c, cam);
       if (d < 64 && entityVisible([c[0]+0.5,c[1]+0.5,c[2]+0.5],cam,0.8,0.8)) near.push([d,key,o]);
     }
@@ -10865,8 +10915,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   // 第一人称着火时，屏幕下方的两片火
   function buildFire(toWorld) {
-    if (me.fire <= 0 || view) return;
-    const i = Math.floor(clock / 2) % 16, u = i % 4 / 4, v = Math.floor(i / 4) / 4;
+    if (renderSnapshot.fire <= 0 || view) return;
+    const i = Math.floor(renderSnapshot.clock / 2) % 16, u = i % 4 / 4, v = Math.floor(i / 4) / 4;
     for (const side of [-1, 1]) {
       const pose = new Pose().move(-side * 0.24, -0.3, 0).rotY(side * 10 * DEG);
       plainQuad(fireMesh, [[0.5, -0.5], [-0.5, -0.5], [-0.5, 0.5], [0.5, 0.5]].map(([a, b]) => toWorld(pose.at(a, b, -0.5))), [[u + 0.25, v + 0.25], [u, v + 0.25], [u, v], [u + 0.25, v]], (13 | 128 | 255 << 8 | 255 << 16) >>> 0);
@@ -10875,8 +10925,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   // 受伤时镜头歪一下；死后慢慢倒下
   function tiltPose(part) {
     let p = new Pose();
-    if (me.dead) p = p.rotZ((40 - 8000 / (Math.min(20, me.deadTime + part) + 200)) * DEG);
-    if (me.hurt > 0) { const f = Math.sin(((me.hurt - part) / 10) ** 4 * Math.PI); p = p.rotY(-me.hurtDir).rotZ(-f * 14 * opt.tilt / 100 * DEG).rotY(me.hurtDir); }
+    if (renderSnapshot.dead) p = p.rotZ((40 - 8000 / (Math.min(20, renderSnapshot.deadTime + part) + 200)) * DEG);
+    if (renderSnapshot.hurt > 0) { const f = Math.sin(((renderSnapshot.hurt - part) / 10) ** 4 * Math.PI); p = p.rotY(-renderSnapshot.hurtDir).rotZ(-f * 14 * opt.tilt / 100 * DEG).rotY(renderSnapshot.hurtDir); }
     return p;
   }
 
@@ -11528,13 +11578,54 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     return { reset, sync, wake, alpha, stats: () => ({ ticks, droppedMs, pendingMs: debt, running }) };
   }
   const simulationActive = () => !document.hidden && !busy && (playing || invOpen || liveScreen());
-  // 发布只读视图，渲染不再从 WASM 玩家状态数组读取连续位置。
+  // 逻辑刻结束时一次性发布纯视觉数据，不把 AI 路径、碰撞、骑乘引用等交给渲染。
+  const renderFields = {
+    mobs: "p prev kind color size prevYaw yaw prevHead head prevPitch pitch prevLimb limb prevPhase phase age hurt dying baby prevFuse fuse prevSquish squish eat prevFlap flap prevSpread spread charge ride swing chase saddle draw fire".split(" "),
+    carts: "p prev boat prevYaw yaw hurt dmg dir cargo fuel oars prevOars where".split(" "),
+    arrows: "p prev dir v".split(" "),
+    shots: "p prev age kind".split(" "),
+    fireballs: "p prev age".split(" "),
+    primed: "p prev fuse".split(" "),
+    orbs: "p prev n".split(" "),
+    puffs: "p prev size kind age life tone pic".split(" "),
+    falling: "x y z prev b".split(" "),
+    drops: "p prev age spin n b".split(" "),
+    dust: "p prev size u w layer home".split(" "),
+    bobber: "p prev off".split(" "),
+    mining: "cell progress".split(" "),
+  };
+  function renderRecord(o, fields) {
+    if (!o) return null;
+    const out = {};
+    for (const key of fields) {
+      const value = o[key];
+      out[key] = key === "ride" ? !!value : Array.isArray(value) || ArrayBuffer.isView(value) ? Object.freeze(Array.from(value)) : value;
+    }
+    return Object.freeze(out);
+  }
+  const renderList = (list, fields) => Object.freeze(list.map(o => renderRecord(o, fields)));
   function publishRenderSnapshot() {
     renderSnapshot=Object.freeze({
       pos:Object.freeze(pos()),prev:Object.freeze([...prevPos]),eyeBefore,eyeNow,eyeHeight:eyeHeight(),crouch,
       boatDelta:ride?.boat&&ride.seen!==undefined?wrap(ride.prevYaw-ride.yaw):0,
       bob,prevBob,bobDist,prevDist,fovMod,prevFov,vision,bodyYaw,prevBody,headYaw,prevHead,limb,prevLimb,phase,prevPhase,age,
-      target:renderTarget?Object.freeze([...renderTarget]):null,dead:me.dead
+      target:renderTarget?Object.freeze([...renderTarget]):null,dead:me.dead,
+      fire:me.fire,hurt:me.hurt,hurtDir:me.hurtDir,deadTime:me.deadTime,riding:!!ride,
+      entities:Object.freeze({
+        mobs:renderList(mobs,renderFields.mobs),
+        carts:renderList(carts,renderFields.carts),
+        arrows:renderList(arrows,renderFields.arrows),
+        shots:renderList(shots,renderFields.shots),
+        fireballs:renderList(fireballs,renderFields.fireballs),
+        primed:renderList(primed,renderFields.primed),
+        orbs:renderList(orbs,renderFields.orbs),
+        puffs:renderList(puffs,renderFields.puffs),
+        falling:renderList(falling,renderFields.falling),
+        drops:renderList(drops,renderFields.drops),
+        dust:renderList(dust,renderFields.dust),
+        bobber:renderRecord(bobber,renderFields.bobber)
+      }),
+      mining:renderRecord(mining,renderFields.mining),clock
     });
   }
   function resetSimulation() {
