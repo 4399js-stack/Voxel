@@ -25,12 +25,12 @@ enum { MINY = -64, TALL = 384, SEC = 16, NY = TALL / SEC, CHUNK = 256 * TALL, SL
 //   225 下界传送门（0 沿 x、1 沿 z）：没有碰撞，发出 11 级光，挖不动
 //   226 青金石块、227 青金石矿石、228 砂岩、229 音符盒（音高 0-24，通着电加 32）、230-235 发射器（朝北南西东上下，状态 1 = 触发过了）、
 //   236-238 白桦原木、239-241 云杉原木（竖着、沿 x、沿 z）、242 白桦树叶、244 云杉树叶（加 1 是玩家放的）、246 蛋糕（吃了几口 0-6）
-//   247 圆石、橡木、砂岩、石头台阶（材料 * 2 + 上半格 1），248-251 它们叠成的整格（和对应的整块一样画）、252 红石中继器（朝向 + 延迟 * 4 + 亮着 16 + 锁住 32，高 2/16）
+//   247 圆石、橡木、砂岩、石头台阶（材料 * 2 + 上半格 1），248-251 它们叠成的整格（和对应的整块一样画）、252 红石中继器（朝向 + 延迟 * 4 + 亮着 16 + 锁住 32，高 2/16），253 床（朝向 + 床头 4 + 有人睡 8 + 颜色 * 16，高 9/16，外侧两条腿）
 // 78 下界岩、79 灵魂沙（看着是整块，碰撞高 14/16）
 // 121 冰（有碰撞、半透明，光穿过时减 1，网格在 JS 里画）、122 雪块、123 黏土；124 只在网格里用：上面盖着雪的草方块
 // 80-95 立着的告示牌、96-99 墙上的告示牌（朝北南西东）：没有碰撞、不挡光，流体进不来
 enum { GRASS = 1, BEDROCK = 6, SAPLING = 8, LEAVES = 15, WATER = 16, LAVA = 32, FLUID_END = 48, PLACED_LEAVES = 50, GLASS = 51,
-       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, LADDER = 126, FIRE = 120, DOOR = 166, DOOR_UP = 182, RAIL = 190, RAIL_END = 200, DIAMOND_ORE = 109, CHEST = 130, CHEST_END = 142, FARM = 142, CROP = 150, CROP_END = 158, RED_ORE = 117, LIT_ORE = 118, CAGE = 119, ICE = 121, SNOW_BLOCK = 122, CLAY = 123, SNOWY = 124, WIDE = 200, WIDE_END = 253, SLABS = 247, DSLAB = 248, REPEATER = 252, LAPIS_ORE = 227, SANDSTONE = 228, SAND = 9, BIRCH_LEAVES = 242, SPRUCE_LEAVES = 244, CAKE = 246, PORTAL = 225, NETHERRACK = 78, GRAVEL = 10, CUBES = 219, GLOWSTONE = 219, PUMPKIN = 220, JACK = 221, SOUL_SAND = 79, WIRE_END = 215, SNOW = 215, CACTUS = 216, CANE = 217, FENCE = 218, STAIR = 200, STAIR_END = 202, IRON_DOOR = 202, LEVER = 203, BUTTON = 204, PLATE = 205, RED_TORCH = 207, WIRE = 209, LIT_FURNACE = 162, FURNACE_END = 166 };
+       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, LADDER = 126, FIRE = 120, DOOR = 166, DOOR_UP = 182, RAIL = 190, RAIL_END = 200, DIAMOND_ORE = 109, CHEST = 130, CHEST_END = 142, FARM = 142, CROP = 150, CROP_END = 158, RED_ORE = 117, LIT_ORE = 118, CAGE = 119, ICE = 121, SNOW_BLOCK = 122, CLAY = 123, SNOWY = 124, WIDE = 200, WIDE_END = 254, BED = 253, SLABS = 247, DSLAB = 248, REPEATER = 252, LAPIS_ORE = 227, SANDSTONE = 228, SAND = 9, BIRCH_LEAVES = 242, SPRUCE_LEAVES = 244, CAKE = 246, PORTAL = 225, NETHERRACK = 78, GRAVEL = 10, CUBES = 219, GLOWSTONE = 219, PUMPKIN = 220, JACK = 221, SOUL_SAND = 79, WIRE_END = 215, SNOW = 215, CACTUS = 216, CANE = 217, FENCE = 218, STAIR = 200, STAIR_END = 202, IRON_DOOR = 202, LEVER = 203, BUTTON = 204, PLATE = 205, RED_TORCH = 207, WIRE = 209, LIT_FURNACE = 162, FURNACE_END = 166 };
 enum { CLEAN = 0, DIRTY_LIGHT = 1, DIRTY_BLOCK = 2 };   // 段状态：只有光照变了 / 方块变了（要在当帧重建）
 enum { QUEUE = 1 << 18, TOUCHED = 1 << 18, HASH = 1 << 19 };
 
@@ -67,7 +67,7 @@ static inline int torch(int b) { return b >= TORCH && b < TORCH_END; }
 static inline int rail(int b) { return b >= RAIL && b < RAIL_END; }
 // 贴着一条边的薄板：梯子、门。126-129 梯子（朝北南西东）；166-181 门的下半（朝向 + 开着 4 + 合页在右 8），182-189 门的上半（板子朝哪边 + 贴图反过来 4）；190-199 铁轨
 static inline int panel(int b) { return (b >= LADDER && b < LADDER + 4) || (b >= DOOR && b < RAIL); }
-static inline int wide(int b) { return (b >= WIDE && b < CUBES) || b == PORTAL || b == CAKE || b == SLABS || b == REPEATER; }
+static inline int wide(int b) { return (b >= WIDE && b < CUBES) || b == PORTAL || b == CAKE || b == SLABS || b == REPEATER || b == BED; }
 static inline int stair(int b) { return b >= STAIR && b < STAIR_END; }
 static inline int thin(int b) { return plant(b) || sign(b) || torch(b) || rail(b) || (b >= LEVER && b < WIRE_END) || b == SNOW || b == CANE || b == PORTAL; }   // 雪虽然有碰撞，别的地方都按薄的算
 static inline int chest(int b) { return b >= CHEST && b < CHEST_END; }
@@ -1054,11 +1054,11 @@ void EXPORT(take)(int n, int a, int c, int low, int high) {
 static u8 kinds[256], forms[256][6];   // 见“碰撞”
 // 200-214 号方块由几个长方体拼成，各种状态的都先列好
 struct Form { u8 n, box[9][6]; };
-static struct Form slabForm[2], repeaterForm, stairForm[256], doorForm[24], leverForm[256], buttonForm[256], plateForm, wireForm[81], snowForm[8], snowBody[8], cactusForm, cactusBody, caneForm, wholeForm, portalForm[2], cakeForm[7], fenceForm[16], fenceBody[16];   // Body：碰撞用的，比看到的矮一点
+static struct Form bedForm[8], slabForm[2], repeaterForm, stairForm[256], doorForm[24], leverForm[256], buttonForm[256], plateForm, wireForm[81], snowForm[8], snowBody[8], cactusForm, cactusBody, caneForm, wholeForm, portalForm[2], cakeForm[7], fenceForm[16], fenceBody[16];   // Body：碰撞用的，比看到的矮一点
 static const struct Form *formOf(int b, int e) {
-  return b == SLABS ? &slabForm[e & 1] : b == REPEATER ? &repeaterForm : b == CAKE ? &cakeForm[e % 7] : b == SNOW ? &snowBody[e & 7] : b == CACTUS ? &cactusBody : b == CANE ? &caneForm : b == FENCE ? &fenceBody[e & 15] : stair(b) ? &stairForm[e] : b == IRON_DOOR ? &doorForm[e < 24 ? e : 0] : b == LEVER ? &leverForm[e] : b == BUTTON ? &buttonForm[e] : b < RED_TORCH ? &plateForm : b >= WIRE ? &wireForm[(((b - WIRE) << 8 | e) >> 4) % 81] : 0;
+  return b == BED ? &bedForm[e & 7] : b == SLABS ? &slabForm[e & 1] : b == REPEATER ? &repeaterForm : b == CAKE ? &cakeForm[e % 7] : b == SNOW ? &snowBody[e & 7] : b == CACTUS ? &cactusBody : b == CANE ? &caneForm : b == FENCE ? &fenceBody[e & 15] : stair(b) ? &stairForm[e] : b == IRON_DOOR ? &doorForm[e < 24 ? e : 0] : b == LEVER ? &leverForm[e] : b == BUTTON ? &buttonForm[e] : b < RED_TORCH ? &plateForm : b >= WIRE ? &wireForm[(((b - WIRE) << 8 | e) >> 4) % 81] : 0;
 }
-static const struct Form *lookForm(int b, int e) { return b == SLABS || b == REPEATER ? formOf(b, e) : b == CAKE ? &cakeForm[e % 7] : b == PORTAL ? &portalForm[e & 1] : b >= CUBES ? &wholeForm : b == SNOW ? &snowForm[e & 7] : b == CACTUS ? &cactusForm : b == FENCE ? &fenceForm[e & 15] : formOf(b, e); }   // 选中框
+static const struct Form *lookForm(int b, int e) { return b == SLABS || b == REPEATER || b == BED ? formOf(b, e) : b == CAKE ? &cakeForm[e % 7] : b == PORTAL ? &portalForm[e & 1] : b >= CUBES ? &wholeForm : b == SNOW ? &snowForm[e & 7] : b == CACTUS ? &cactusForm : b == FENCE ? &fenceForm[e & 15] : formOf(b, e); }   // 选中框
 static inline int solidAt(int x, int y, int z);
 static inline int extAt(int x, int y, int z) { int i = at(x, y, z); return i < 0 ? 0 : extOf(i); }
 int EXPORT(form_of)(int id) { const struct Form *f = id < 512 ? 0 : lookForm(WIDE + ((id - 512) >> 8), id & 255); return (int)f; }
@@ -1182,7 +1182,7 @@ double EXPORT(camera_dist)(double ox, double oy, double oz, double dx, double dy
         double q[3] = { x + (k & 1 ? 0.15 : -0.15) - cx, y + (k & 2 ? 0.15 : -0.15) - cy, z + (k & 4 ? 0.15 : -0.15) - cz };
         if (q[0] < forms[b][0] / 16.0 || q[0] > forms[b][3] / 16.0 || q[2] < forms[b][2] / 16.0 || q[2] > forms[b][5] / 16.0) continue;
       }
-      if (b == IRON_DOOR || stair(b) || b == SLABS || b == REPEATER) {
+      if (b == IRON_DOOR || stair(b) || b == SLABS || b == REPEATER || b == BED) {
         const struct Form *f = formOf(b, extAt(cx, cy, cz));
         double q[3] = { (x + (k & 1 ? 0.15 : -0.15) - cx) * 16, (y + (k & 2 ? 0.15 : -0.15) - cy) * 16, (z + (k & 4 ? 0.15 : -0.15) - cz) * 16 };
         int in = 0;
@@ -1241,6 +1241,12 @@ static void wideShapes(void) {
   }
   add(&portalForm[0], 0, 0, 6, 16, 16, 10); add(&portalForm[1], 6, 0, 0, 10, 16, 16);
   for (int e = 0; e < 7; e++) add(&cakeForm[e], 1 + e * 2, 0, 1, 15, 8, 15);
+  for (int e = 0; e < 8; e++) {   // 腿在远离另一半的那一头
+    struct Form *f = &bedForm[e];
+    int w = (e & 3) ^ (e & 4 ? 0 : 1), lo = w & 1 ? 13 : 0;   // 腿靠哪边：北南西东
+    add(f, 0, 3, 0, 16, 9, 16);
+    for (int k = 0; k < 2; k++) { int o = k * 13; if (w < 2) add(f, o, 0, lo, o + 3, 3, lo + 3); else add(f, lo, 0, o, lo + 3, 3, o + 3); }
+  }
   add(&slabForm[0], 0, 0, 0, 16, 8, 16); add(&slabForm[1], 0, 8, 0, 16, 16, 16); add(&repeaterForm, 0, 0, 0, 16, 2, 16);
   add(&wholeForm, 0, 0, 0, 16, 16, 16);
   add(&cactusForm, 1, 0, 1, 15, 16, 15); add(&cactusBody, 1, 0, 1, 15, 15, 15); add(&caneForm, 2, 0, 2, 14, 16, 14);
@@ -1260,7 +1266,7 @@ static void shapes(void) {
   for (int b = 0; b < 256; b++) {
     u8 *f = forms[b];
     f[0] = f[1] = f[2] = 0; f[3] = f[4] = f[5] = 16;
-    int part = halved(b) || farm(b) || chest(b) || panel(b) || b == IRON_DOOR || stair(b) || b == CACTUS || b == FENCE || b == SOUL_SAND || b == CAKE || b == SLABS || b == REPEATER;
+    int part = halved(b) || farm(b) || chest(b) || panel(b) || b == IRON_DOOR || stair(b) || b == CACTUS || b == FENCE || b == SOUL_SAND || b == CAKE || b == SLABS || b == REPEATER || b == BED;
     kinds[b] = b == SNOW ? 2 : solid(b) ? part ? 2 : 1 : fluid(b) || b == FIRE ? 4 : 0;
     if (b == SLAB) f[4] = 8;
     if (b == SLAB_TOP) f[1] = 8;
