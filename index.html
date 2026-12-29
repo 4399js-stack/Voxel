@@ -1338,7 +1338,37 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     terrainStats.arenaCompactions++;terrainStats.arenaMovedBytes+=bytes;
     return next;
   }
+  // 只缓存已经提交到 GPU 的索引字节；逐字比较，绝不用哈希相等来判断可重用。
+  const meshIndexCache=new Map(), MESH_INDEX_CACHE_LIMIT=8*1024*1024;
+  let meshIndexCacheBytes=0;
+  Object.assign(terrainStats,{indexCacheBytes:0,lightIndexReuses:0,lightIndexSavedBytes:0});
+  function forgetMeshIndices(s) {
+    const old=meshIndexCache.get(s);
+    if(old){meshIndexCache.delete(s);meshIndexCacheBytes-=old.byteLength;terrainStats.indexCacheBytes=meshIndexCacheBytes;}
+  }
+  function rememberMeshIndices(s,mesh,reused=false) {
+    if(reused){
+      const old=meshIndexCache.get(s);
+      if(old){meshIndexCache.delete(s);meshIndexCache.set(s,old);}
+      return;
+    }
+    forgetMeshIndices(s);
+    const bytes=mesh.packed.byteLength-mesh.vbytes;
+    if(!bytes||bytes>MESH_INDEX_CACHE_LIMIT/4)return;
+    while(meshIndexCacheBytes+bytes>MESH_INDEX_CACHE_LIMIT)forgetMeshIndices(meshIndexCache.keys().next().value);
+    const copy=new Uint32Array(mesh.packed,mesh.vbytes,bytes/4).slice();
+    meshIndexCache.set(s,copy);meshIndexCacheBytes+=copy.byteLength;terrainStats.indexCacheBytes=meshIndexCacheBytes;
+  }
+  function canReuseMeshIndices(s,mesh) {
+    if(!s.alloc||!mesh.sourceBytes||s.cap<mesh.packed.byteLength||s.vbytes!==mesh.vbytes||s.ibytes!==mesh.ibytes||s.indexType!==mesh.indexType)return false;
+    const old=meshIndexCache.get(s),bytes=mesh.packed.byteLength-mesh.vbytes;
+    if(!old||old.byteLength!==bytes)return false;
+    const next=new Uint32Array(mesh.packed,mesh.vbytes,bytes/4);
+    for(let i=0;i<next.length;i++)if(next[i]!==old[i])return false;
+    return true;
+  }
   function giveBack(s) {
+    forgetMeshIndices(s);
     const a = s.alloc;
     if (!a) return;
     terrainStats.vertexBytes -= s.vbytes || 0; terrainStats.indexBytes -= s.ibytes || 0;
@@ -1584,7 +1614,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   let packingWorkers=null, packingFailed=false, packSerial=0;
   const packingJobs=new Map(), readyMeshes=[];
   Object.assign(terrainStats,{workerJobs:0,workerCompleted:0,workerThreads:0,workerReady:0,
-    workerWasmBuilt:0,syncWasmBuilt:0,workerStale:0,workerFallbacks:0,workerSnapshotBytes:0,workerSnapshotOriginalBytes:0,workerPageHits:0,workerPageMisses:0,workerWasmMs:0,workerPackMs:0,workerError:"",workerRestarts:0,copyReused:0,splitUploads:0,chunksGrown:0,growMs:0,joinMs:0,chunkCommitMs:0,chunkCommitPeakMs:0,chunkCommitCount:0,joinEstimateMs:1.5,joinDeferred:0,pumpMs:0,pumpRuns:0,cullAsync:0,cullSync:0,cullWorkerMs:0,cullLagMs:0});
+    workerWasmBuilt:0,syncWasmBuilt:0,workerStale:0,lightRebuildCoalesced:0,workerStaleEarly:0,workerFallbacks:0,workerSnapshotBytes:0,workerSnapshotOriginalBytes:0,workerPageHits:0,workerPageMisses:0,workerWasmMs:0,workerPackMs:0,workerError:"",workerRestarts:0,copyReused:0,splitUploads:0,chunksGrown:0,growMs:0,joinMs:0,chunkCommitMs:0,chunkCommitPeakMs:0,chunkCommitCount:0,joinEstimateMs:1.5,joinDeferred:0,pumpMs:0,pumpRuns:0,cullAsync:0,cullSync:0,cullWorkerMs:0,cullLagMs:0});
   function cancelPacking(s) {
     if (s.part) dropPart(s.part);
     if (!s.packTicket) return;
@@ -1603,7 +1633,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     for (const [ticket,j] of packingJobs) if (j.s.packTicket===ticket) {
       j.s.packTicket=0;
       // 若线程失败，所有仍然有效的任务回到原同步队列，不会丢失网格。
-      dirty[j.s.i]=Math.max(dirty[j.s.i],1);dirtyChunk[j.s.slot]=1;
+      dirty[j.s.i]=Math.max(dirty[j.s.i],j.originalDirty||1);dirtyChunk[j.s.slot]=1;
     }
     packingJobs.clear();readyMeshes.length=0;
     terrainStats.workerJobs=terrainStats.workerThreads=terrainStats.workerReady=0;
@@ -1630,7 +1660,13 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
           if(data.kind!=="result"){stopPacking("Unexpected worker response");return;}
           w.jobs--;w.started=performance.now();returnCopyBuffer(data.spare);pokePump();
           terrainStats.workerWasmBuilt++;terrainStats.workerWasmMs+=data.wasmMs;terrainStats.workerPackMs+=data.packMs;
-          if(!packingJobs.has(data.ticket))return;
+          const job=packingJobs.get(data.ticket);
+          if(!job)return;
+          // 过期结果不进入 GPU 上传队列，尽早恢复原来的重建优先级。
+          if(!validPacking(job,job.s)){
+            finishMesh(data.ticket,job,data.mesh,data.graph,data.wetCells,data.lightHalo);
+            terrainStats.workerStaleEarly++;return;
+          }
           if(data.lightHalo){terrainStats.lightHaloBuilt++;terrainStats.lightHaloBytes+=data.lightHalo.byteLength;}
           readyMeshes.push(data);
         };
@@ -1676,7 +1712,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const ticket=++packSerial,smooth=video.smooth,leaves=video.leaves,originalDirty=dirty[s.i];
     if(!w.jobs++)w.started=performance.now();
     const versions=snapshot.versions;delete snapshot.versions;
-    s.packTicket=ticket;packingJobs.set(ticket,{s,neighbors,smooth,leaves,versions});
+    s.packTicket=ticket;packingJobs.set(ticket,{s,neighbors,smooth,leaves,versions,originalDirty});
     // 旧任务完成前允许 WASM 将新变化重新标脏。保守开放遮挡图，绝不因旧图错误隐藏地形。刚载入的段本来就是开放的
     dirty[s.i]=0;
     if(!s.fresh&&!s.wide){s.wide=openGraph(s.i);}
@@ -1723,19 +1759,19 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const i=parts.indexOf(p);if(i<0)return;
     parts.splice(i,1);giveBack(p.holder);p.s.part=null;
     const s=p.s;
-    if(packingJobs.delete(p.ticket)){terrainStats.workerStale++;s.packTicket=0;if(loaded.has(pool[s.slot])){dirty[s.i]=Math.max(dirty[s.i],1);dirtyChunk[s.slot]=1;}}
+    if(packingJobs.delete(p.ticket)){terrainStats.workerStale++;s.packTicket=0;if(loaded.has(pool[s.slot])){dirty[s.i]=Math.max(dirty[s.i],p.job.originalDirty||1);dirtyChunk[s.slot]=1;}}
   }
-  function finishMesh(ticket,job,mesh,graph,wetCells,lightHalo=null,holder=null) {
+  function finishMesh(ticket,job,mesh,graph,wetCells,lightHalo=null,holder=null,reuseIndices=false) {
     const s=job.s;
     packingJobs.delete(ticket);s.packTicket=0;
     if(!validPacking(job,s)) {
       terrainStats.workerStale++;if(holder)giveBack(holder);
-      dirty[s.i]=Math.max(dirty[s.i],1);dirtyChunk[s.slot]=1;
+      dirty[s.i]=Math.max(dirty[s.i],job.originalDirty||1);dirtyChunk[s.slot]=1;
       return;
     }
     // 网格、当前流体和真实六向遮挡数据在同一次主线程提交中生效。
     closeGraph(s,graph);
-    meshFluid(s,wetCells,lightHalo);applyTerrainMesh(s,mesh,holder);
+    meshFluid(s,wetCells,lightHalo);applyTerrainMesh(s,mesh,holder,reuseIndices);
     terrainStats.workerCompleted++;
   }
   function pumpParts() {
@@ -1763,9 +1799,11 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       }
       const {ticket,mesh,graph,wetCells,lightHalo}=readyMeshes[best],job=packingJobs.get(ticket);
       if(!job||job.s.packTicket!==ticket){readyMeshes.splice(best,1);continue;}
-      const s=job.s,size=mesh.packed.byteLength,room=uploadRoom();
+      const s=job.s,room=uploadRoom();
       // 已过期的大网格先丢弃，不能卡住整个上传队列。
       if(!validPacking(job,s)){readyMeshes.splice(best,1);finishMesh(ticket,job,mesh,graph,wetCells,lightHalo);continue;}
+      const reuseIndices=job.originalDirty===1&&mesh.vbytes<=room&&canReuseMeshIndices(s,mesh);
+      const size=reuseIndices?mesh.vbytes:mesh.packed.byteLength;
       if(size>room) {
         uploads.starved=true;
         if(room<32768||parts.length>=4)return false;
@@ -1778,7 +1816,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
         pumpParts();return false;
       }
       readyMeshes.splice(best,1);first=false;
-      finishMesh(ticket,job,mesh,graph,wetCells,lightHalo);
+      finishMesh(ticket,job,mesh,graph,wetCells,lightHalo,null,reuseIndices);
     }
     terrainStats.workerJobs=packingJobs.size;
     return readyMeshes.length>0;
@@ -7035,7 +7073,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   let frameHeadroom=4, frameWorkStart=0, lastCpuFrame=0;
   function workBudget(max) { return Math.max(0.5, Math.min(max, frameHeadroom-(performance.now()-frameWorkStart))); }
   let lastBorn=-Infinity;
-  function applyTerrainMesh(s,mesh,holder=null) {
+  function applyTerrainMesh(s,mesh,holder=null,reuseIndices=false) {
     terrainRevision++;
     s.count=mesh.sourceBytes/16;
     if (s.fresh) {   // 第一次建好：离得近的和进入世界前就建好的直接显示
@@ -7056,12 +7094,17 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       const {alloc}=holder;
       alloc.slab.allocations.delete(holder);alloc.slab.allocations.add(s);
       Object.assign(s,{alloc,buf:holder.buf,cap:holder.cap});holder.alloc=null;
-    } else fitBuffer(s,mesh.packed.byteLength);
+    } else if(!reuseIndices)fitBuffer(s,mesh.packed.byteLength);
     terrainStats.vertexBytes+=mesh.vbytes-(s.vbytes||0);
     terrainStats.indexBytes+=mesh.ibytes-(s.ibytes||0);
     terrainStats.sourceBytes+=mesh.sourceBytes-(s.sourceBytes||0);
     const {packed,...meta}=mesh;Object.assign(s,meta);
-    if(!holder){device.queue.writeBuffer(s.buf,s.alloc.offset,packed);terrainStats.uploadedThisFrame+=packed.byteLength;}
+    if(!holder){
+      const bytes=reuseIndices?mesh.vbytes:packed.byteLength;
+      device.queue.writeBuffer(s.buf,s.alloc.offset,packed,0,bytes);terrainStats.uploadedThisFrame+=bytes;
+      if(reuseIndices){terrainStats.lightIndexReuses++;terrainStats.lightIndexSavedBytes+=packed.byteLength-bytes;}
+    }
+    rememberMeshIndices(s,mesh,reuseIndices);
     s.alloc.slab.revision++;
     live.add(s);
   }
@@ -7078,8 +7121,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     return true;
   }
   function rebuild(s) {
+    const pending=packingJobs.get(s.packTicket);
+    if(pending)dirty[s.i]=Math.max(dirty[s.i],pending.originalDirty||1);
     cancelPacking(s);
-    const urgent=urgentNow(s);
+    const urgent=urgentNow(s),originalDirty=dirty[s.i];
     s.own=false;
     if(!urgent&&!trivialTerrain(s)){
       const result=schedulePacking(s);
@@ -7094,7 +7139,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if(!s.fresh&&!s.wide)s.wide={old:before,age:graphAge+1};
     closeGraph(s,graph);
     terrainStats.syncWasmBuilt++;
-    if(n)applyTerrainMesh(s,packTerrain(new Uint32Array(wasm.memory.buffer,wasm.mesh_ptr(),n*4)));
+    if(n){
+      const mesh=packTerrain(new Uint32Array(wasm.memory.buffer,wasm.mesh_ptr(),n*4));
+      applyTerrainMesh(s,mesh,null,originalDirty===1&&canReuseMeshIndices(s,mesh));
+    }
     else applyTerrainMesh(s,{sourceBytes:0});
     return true;
   }
@@ -7138,6 +7186,11 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     while(waiting.length&&(first||performance.now()<until)) {
       const s=waiting[0];
       if(!dirty[s.i]||pool[s.slot].near!==8||!loaded.has(pool[s.slot])){popTask(waiting,rebuildOrder);terrainStats.pending=waiting.length;continue;}
+      // 远处已显示的段若只有光照再度变脏，先等在途快照返回，合并成一次最新重建。
+      // 不清脏标记，不阻塞堆中其他任务；首次显示、近处及方块修改仍按原优先级处理。
+      if(dirty[s.i]===1&&!s.fresh&&(!s.seen||s.dist>=1024)&&s.packTicket&&!s.part&&packingJobs.has(s.packTicket)){
+        popTask(waiting,rebuildOrder);terrainStats.pending=waiting.length;terrainStats.lightRebuildCoalesced++;continue;
+      }
       if(performance.now()<tightUntil&&!(s.seen&&s.dist<4096))return false;   // 显存紧张：先只管眼前的
       if(uploadRoom()<=0&&readyMeshes.length>=8)return false;   // 做好的都还没送完，先不做新的
       if(!rebuild(s))return false;
