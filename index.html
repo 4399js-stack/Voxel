@@ -7610,7 +7610,12 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     slime: { hp: 16, w: 2.08, h: 2.08, eye: 1.3, speed: 0.6, range: 16, xp: () => 4, why: "被史莱姆杀死了" },
   };
   // 史莱姆分大中小：生命是边长的平方，小的不伤人。别的地方都通过 typeOf 查
-  const SLIMES = Object.fromEntries([1, 2, 4].map(n => [n, { ...MOBS.slime, hp: n * n, w: 0.52 * n, h: 0.52 * n, eye: 0.325 * n, speed: 0.2 + 0.1 * n, xp: () => n, hit: n > 1 ? n : 0 }])), CHICK = { ...MOBS.chicken, w: 0.2, h: 0.35, eye: 0.28, xp: () => 0 }, typeOf = m => m.kind === "slime" ? SLIMES[m.size] : m.baby ? CHICK : MOBS[m.kind];
+  const SLIMES = Object.fromEntries([1, 2, 4].map(n => [n, { ...MOBS.slime, hp: n * n, w: 0.52 * n, h: 0.52 * n, eye: 0.325 * n, speed: 0.2 + 0.1 * n, xp: () => n, hit: n > 1 ? n : 0 }])), YOUNG = Object.fromEntries(["pig", "sheep", "cow", "chicken"].map(kind => {
+    const t = MOBS[kind];
+    return [kind, { ...t, w: t.w * 0.5, h: t.h * 0.5, eye: kind === "chicken" ? 0.28 : t.eye * 0.5, xp: () => 0 }];
+  })), typeOf = m => m.kind === "slime" ? SLIMES[m.size] : m.baby < 0 && YOUNG[m.kind] ? YOUNG[m.kind] : MOBS[m.kind];
+  const ANIMAL_FOOD = { pig: APPLE, sheep: WHEAT, cow: WHEAT, chicken: SEEDS };
+  const GROW_TIME = 24000, COURTSHIP_TIME = 600, BREED_REST = 4800;
   // 绵羊自然出现的颜色（温带）：黑、灰、淡灰各 5%，棕 3%，其余白色，其中 1/500 是粉红色；后面是羊毛染上的颜色
   const FLEECE = { white: [230, 230, 230], light_gray: [117, 117, 113], gray: [53, 59, 61], black: [21, 21, 24], brown: [98, 63, 37], pink: [182, 104, 127], red: [132, 34, 28], orange: [186, 96, 21], yellow: [190, 162, 45], lime: [96, 149, 23], green: [70, 93, 16], cyan: [16, 117, 117], light_blue: [43, 134, 163], blue: [45, 51, 127], purple: [102, 37, 138], magenta: [149, 58, 141] }, FLEECES = Object.keys(FLEECE);
   // 天生的毛色看是哪种气候：温和的地方多半是白的，热的地方多半是棕的，冷的地方多半是黑的
@@ -7625,6 +7630,12 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const m = { kind, size, p: [...p], prev: [...p], v: [0, 0, 0], yaw: turn, prevYaw: turn, head: turn, prevHead: turn, pitch: 0, prevPitch: 0, hp: typeOf({ kind, size }).hp,
       ground: false, age: 0, idle: 0, fire: 0, safe: 0, lastHit: 0, hurt: 0, dying: 0, byPlayer: 0, fall: 0, limb: 0, prevLimb: 0, phase: 0, prevPhase: 0,
       path: null, pace: 1, wait: 0, look: 0, lookAt: null, chase: 0, cool: 0, swing: 0, panic: 0, seen: 0, draw: 0, strafe: -1, side: false, back: false, fuse: 0, prevFuse: 0, stuck: 0, ...(kind === "sheep" ? { color: pickFleece(p[0], p[2]), eat: 0 } : null), ...(size ? { squish: 0, prevSquish: 0, squishTo: 0, hop: 10 + rnd(20), turnIn: 0, wish: turn } : null), ...(kind === "chicken" ? { baby: 0, lay: layTime(), flap: 0, prevFlap: 0, spread: 0, prevSpread: 0, beat: 1 } : null), ...(kind === "ghast" ? { want: null, glide: 0, charge: 0 } : kind === "zombified_piglin" ? { anger: 0 } : null), ...saved, size };
+    if (ANIMAL_FOOD[kind]) {
+      m.baby = Math.min(0, Number.isFinite(m.baby) ? Math.trunc(m.baby) : 0);
+      m.love = m.baby < 0 ? 0 : clamp(Number.isFinite(m.love) ? Math.trunc(m.love) : 0, 0, COURTSHIP_TIME);
+      m.breedRest = clamp(Number.isFinite(m.breedRest) ? Math.trunc(m.breedRest) : 0, 0, BREED_REST);
+      if (m.breedRest) m.love = 0;
+    }
     if (mobs.length < MOB_CAP) mobs.push(m);
     return m;
   }
@@ -7717,6 +7728,97 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const e = mobEye(m), bright = brightAt(e);
     if (bright > 0.5 && Math.random() * 30 < (bright - 0.4) * 2 && underSky(...e)) m.fire = Math.max(m.fire, 160);
   }
+  // ==== 动物喂食、求偶与成长（只使用已有食物） ====
+  const isAnimal = m => !!m && !!ANIMAL_FOOD[m.kind];
+  const canCourt = m => isAnimal(m) && !m.baby && !m.breedRest && m.love > 0 && !m.dying && !m.gone && !m.ride && !m.rider && !m.panic;
+  function animalMood(m, n = 4) {
+    if (!dustShown()) return;
+    for (let i = 0; i < n; i++) redPuff([m.p[0] + (Math.random() - 0.5) * 0.7, m.p[1] + typeOf(m).h + Math.random() * 0.4, m.p[2] + (Math.random() - 0.5) * 0.7], 1);
+  }
+  function ageAnimal(m) {
+    if (m.baby < 0) {
+      // 长大前确认有空间，避免成年碰撞箱卡进屋顶或墙。
+      if (m.baby < -1) m.baby++;
+      else {
+        const { w, h } = MOBS[m.kind], [x, y, z] = m.p;
+        if (!blocked([x - w / 2, y, z - w / 2], [x + w / 2, y + h, z + w / 2])) m.baby = 0;
+      }
+    }
+    if (m.breedRest > 0) m.breedRest--;
+    if (m.love > 0) {
+      m.love--;
+      if (m.love > 0 && m.age % 20 === 0) animalMood(m, 1);
+    }
+  }
+  function feedAnimal(m) {
+    const food = ANIMAL_FOOD[m.kind];
+    if (!food || m.dying || m.gone) return false;
+    const list = inv[slot]?.b === food ? inv : offhand[0]?.b === food ? offhand : null, at = list === inv ? slot : 0;
+    if (!list) return false;
+    // 已经吃饱或正在冷却时不吞掉物品，也不误触玩家自己的吃食动作。
+    useHeld = false;
+    if (!m.baby && (m.love > 0 || m.breedRest > 0)) return true;
+    if (m.baby < 0) m.baby = Math.min(-1, m.baby + Math.max(20, Math.ceil(-m.baby * 0.12)));
+    else m.love = COURTSHIP_TIME;
+    m.animalWait = 0;
+    if (!creative && --list[at].n <= 0) list[at] = null;
+    animalMood(m); startSwing(list === offhand); updateBar(); save();
+    return true;
+  }
+  function finishCourtship(a, b) {
+    if (!canCourt(a) || !canCourt(b) || a === b || a.kind !== b.kind || mobs.length >= MOB_CAP ||
+        far(a.p, b.p) > 1.5 || !clear(mobEye(a), mobEye(b))) return false;
+    const { w, h } = YOUNG[a.kind];
+    const center = a.p.map((v, i) => (v + b.p[i]) / 2);
+    const p = [center, a.p, b.p].find(([x, y, z]) => !blocked([x - w / 2, y, z - w / 2], [x + w / 2, y + h, z + w / 2]));
+    if (!p) return false;
+    // 先清除两只成体的求偶状态，同一刻也不会重复生成幼崽。
+    for (const m of [a, b]) { m.love = 0; m.breedRest = BREED_REST; m.mate = null; m.path = null; m.animalMode = null; animalMood(m); }
+    const saved = { baby: -GROW_TIME };
+    if (a.kind === "sheep") saved.color = Math.random() < 0.5 ? a.color : b.color;
+    spawnMob(a.kind, p, saved);
+    dropXp(p, 2 + rnd(4)); save();
+    return true;
+  }
+  function nearestAnimal(m, test, radius) {
+    let best = null, dist = radius;
+    for (const o of mobs) {
+      if (o === m || o.kind !== m.kind || o.dying || o.gone || !test(o)) continue;
+      const d = far(m.p, o.p);
+      if (d < dist) { best = o; dist = d; }
+    }
+    return best;
+  }
+  // 目标按求偶、饲料、幼崽跟随排列；沿用现有寻路，分散重算间隔。
+  function animalGoal(m, player) {
+    if (!isAnimal(m) || m.panic || m.ride || m.rider) { if (m.animalMode) { m.path = null; m.animalMode = null; } return false; }
+    const due = !m.animalWait || --m.animalWait <= 0;
+    if (due) m.animalWait = 12 + rnd(9);
+    let mode = null, to = null, look = null, stop = 2.2;
+    if (canCourt(m)) {
+      if (m.mate && (!canCourt(m.mate) || far(m.p, m.mate.p) > 10)) m.mate = null;
+      if (due) m.mate = nearestAnimal(m, canCourt, 10);
+      if (canCourt(m.mate)) {
+        if (finishCourtship(m, m.mate)) return true;
+        mode = "mate"; to = m.mate.p; look = mobEye(m.mate); stop = 0.65;
+      }
+    } else m.mate = null;
+    const food = ANIMAL_FOOD[m.kind];
+    if (!mode && !me.dead && far(m.p, player) <= 8 && (inv[slot]?.b === food || offhand[0]?.b === food)) {
+      mode = "food"; to = player; look = myEye();
+    }
+    if (!mode && m.baby < 0) {
+      if (m.family && (m.family.dying || m.family.gone || m.family.baby || far(m.p, m.family.p) > 10)) m.family = null;
+      if (due) m.family = nearestAnimal(m, o => !o.baby, 10);
+      if (m.family) { mode = "family"; to = m.family.p; look = mobEye(m.family); stop = 2; }
+    }
+    if (!mode) { if (m.animalMode) m.path = null; m.animalMode = null; return false; }
+    gazeAt(m, look); if (m.kind === "sheep") m.eat = 0;
+    if (far(m.p, to) <= stop) m.path = null;
+    else if (due || m.animalMode !== mode) goTo(m, to, mode === "mate" ? 1.1 : 0.85);
+    m.animalMode = mode;
+    return true;
+  }
   // 返回这一刻的移动 [朝前, 朝右]（以身体朝向为准）、速度倍率、要不要跳
   function think(m) {
     const T = typeOf(m), s = state(), me3 = [s[0], s[1], s[2]], gap = far(m.p, me3);
@@ -7770,8 +7872,9 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       if (lit) { m.path = null; return null; }
       if (target) repath();
     }
+    const animalBusy = animalGoal(m, me3);
     // 绵羊低头吃草，一次 40 刻，快结束时把脚下的草方块吃成泥土
-    if (m.kind === "sheep") {
+    if (m.kind === "sheep" && !animalBusy) {
       if (m.panic > 0) m.eat = 0;
       else if (m.eat > 0) {
         const at = [Math.floor(m.p[0]), Math.floor(m.p[1]) - 1, Math.floor(m.p[2])];
@@ -7782,7 +7885,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
     // 猪和绵羊受伤后四处乱跑
     if (m.panic > 0) { m.panic--; if (!m.path) { const to = randomSpot(m, 5, 4); if (to) goTo(m, to, 1.25); } }
-    if (!target && !m.panic) {
+    if (!target && !m.panic && !animalBusy) {
       // 骷髅白天躲到阴凉处
       if (m.kind === "skeleton" && m.fire > 0 && daylight.dark < 4 && !m.path) { const to = randomSpot(m, 10, 3, (x, y, z) => !underSky(x, y, z)); if (to) goTo(m, to, 1); }
       if (!m.path && m.idle < 100 && rnd(120) === 0) { const to = randomSpot(m, 10, 7); if (to) goTo(m, to, 1); }
@@ -7806,6 +7909,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   const mobLo = [0, 0, 0], mobHi = [0, 0, 0], mobNow = [mobLo, mobHi];   // 正在算的这一只的碰撞箱
   function mobTick(m) {
+    if (!m.dying && isAnimal(m)) ageAnimal(m);
     const T = typeOf(m), v = m.v;
     copyTo(m.prev, m.p); m.prevYaw = m.yaw; m.prevHead = m.head; m.prevPitch = m.pitch; m.prevLimb = m.limb; m.prevPhase = m.phase;
     m.age++; m.idle++;
@@ -7880,6 +7984,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       const o = drops.at(-1); o.n = n; if (d) o.d = d;
     };
     if (m.saddle) drop(SADDLE, 1);
+    if (m.baby < 0) return;
     if (m.kind === "pig") drop(m.fire > 0 ? 266 : 265, 1 + rnd(3));   // 身上着火时直接是熟的
     if (m.kind === "sheep") drop(54 + WOOL.findIndex(([key]) => key === (m.color ?? "white")), 1);
     if (m.kind === "creeper") drop(245, rnd(3));
@@ -7907,7 +8012,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (byPlayer && vulnerable() && m.kind === "zombified_piglin") rouse(m);
     if (byPlayer && m.kind === "spider") { m.angry = true; m.chase = 60; }
     if (from && hit === n) knock(m.v, power, from[0] - m.p[0], from[2] - m.p[2], m.ground);
-    if (!typeOf(m).range) { m.panic = 100; m.path = null; }
+    if (!typeOf(m).range) { m.panic = 100; m.path = null; m.love = 0; m.mate = null; }
     if (m.hp <= 0) { if (m.rider) letOff(m); m.dying = 1; m.path = null; mobLoot(m, shooter); if (m.byPlayer) dropXp([m.p[0], m.p[1] + 0.3, m.p[2]], typeOf(m).xp()); }
     return true;
   }
@@ -9139,7 +9244,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     else if (id === BOAT && (kindOf(there) === WATER || !there && kindOf(blockAt(front[0], front[1] - 1, front[2])) === WATER)) carts.push(newBoat([x + 0.5 + d[0] * 1.1875, front[1] + (kindOf(there) === WATER ? 1 : 0), z + 0.5 + d[2] * 1.1875], Math.atan2(d[0], -d[2])));
     else if ([MINECART, CHEST_CART, FURNACE_CART].includes(id) && (isRail(there) || !there && isRail(blockAt(front[0], front[1] - 1, front[2])))) { const p = [front[0] + 0.5, front[1] + 0.0625 - (isRail(there) ? 0 : 1), front[2] + 0.5]; carts.push(id === MINECART ? newCart(p) : newCargo(p, id === CHEST_CART ? "chest" : "furnace")); }
     else if (slotFor !== undefined && !me.dead && !armor[slotFor] && overlaps(playerBox(), inFront)) { armor[slotFor] = { ...item, n: 1 }; drawStats(); }
-    else if (id === SADDLE && mobs.some(m => m.kind === "pig" && !m.dying && !m.saddle && overlaps(mobBox(m), inFront))) mobs.find(m => m.kind === "pig" && !m.dying && !m.saddle && overlaps(mobBox(m), inFront)).saddle = true;
+    else if (id === SADDLE && mobs.some(m => m.kind === "pig" && !m.dying && !m.baby && !m.saddle && overlaps(mobBox(m), inFront))) mobs.find(m => m.kind === "pig" && !m.dying && !m.baby && !m.saddle && overlaps(mobBox(m), inFront)).saddle = true;
     else throwOut(id, item.d);
     if (used && --item.n <= 0) box[i] = null;
     for (let n = 0; n < 10; n++) { const k = Math.random() * 0.2 + 0.01; puff("smoke", out.map((v, a) => v + d[a] * 0.01 + (Math.random() - 0.5) * (d[a] ? 0 : 0.5)), d.map(v => v * k + bell() * 0.01)); }
@@ -9355,8 +9460,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (!m.ground && m.beat < 1) m.beat = 1;
     m.beat *= 0.9; m.flap += m.beat * 2;
     if (!m.ground && m.v[1] < 0) m.v[1] *= 0.6;
-    if (m.baby) { if (++m.baby >= 0) m.baby = 0; }
-    else if (!m.dying && --m.lay <= 0) { spawnDrop(EGG, [m.p[0], m.p[1] + 0.125, m.p[2]], [Math.random() * 0.2 - 0.1, 0.2, Math.random() * 0.2 - 0.1], 10); m.lay = layTime(); }
+    if (!m.baby && !m.dying && --m.lay <= 0) { spawnDrop(EGG, [m.p[0], m.p[1] + 0.125, m.p[2]], [Math.random() * 0.2 - 0.1, 0.2, Math.random() * 0.2 - 0.1], 10); m.lay = layTime(); }
   }
   // 鸡蛋：八分之一的机会孵出小鸡，其中 1/32 是四只
   function hatch(p) { if (!rnd(8)) for (let i = rnd(32) ? 1 : 4; i > 0; i--) spawnMob("chicken", p, { baby: -24000 }); }
@@ -10006,9 +10110,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
 
   // ---- 鞍：给猪装上就能骑；没有胡萝卜钓竿，猪自己走 ----
   function useMob(m) {
-    if (m.kind === "cow") return !m.dying && milk(m);
+    if (feedAnimal(m)) return true;
+    if (m.kind === "cow") return !m.dying && !m.baby && milk(m);
     if (m.kind === "sheep") return !m.dying && dyeSheep(m);
-    if (m.kind !== "pig" || m.dying) return false;
+    if (m.kind !== "pig" || m.dying || m.baby < 0) return false;
     if (m.saddle && !m.rider && !crouch) return getOn(m);
     const list = inv[slot]?.b === SADDLE ? inv : offhand[0]?.b === SADDLE ? offhand : null, at = list === inv ? slot : 0;
     if (!list || m.saddle) return false;
@@ -10260,6 +10365,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     let flags = o.hurt > 0 || o.dying ? 1 << 27 : 0, pose = o.frame ?? new Pose().move(...p).rotY(-body);   // frame：刷怪笼里的
     if (o.dying) pose = pose.rotZ(Math.min(1, Math.sqrt(Math.max(0, (o.dying + t - 1) / 20 * 1.6))) * (o.kind === "spider" ? Math.PI : Math.PI / 2));   // 蜘蛛死后翻过来
     pose = pose.scale(-1, -1, 1);
+    if (o.baby < 0 && o.kind !== "chicken") pose = pose.scale(0.5);
     if (o.kind === "creeper") {   // 点燃后膨胀、闪白
       const f = (o.prevFuse + (o.fuse - o.prevFuse) * t) / 28, wave = 1 + Math.sin(f * 100) * f * 0.01, big = clamp(f, 0, 1) ** 4;
       pose = pose.scale((1 + big * 0.4) * wave, (1 + big * 0.1) / wave, (1 + big * 0.4) * wave);
@@ -10450,7 +10556,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   function buildShadows(t, cam) {
     if (!video.shadows) return;
-    for (const m of mobs) dropShadow(mixTo(m.prev, m.p, t), cam, m.size ? m.size * 0.25 : m.baby ? 0.15 : SHADOW[m.kind]);
+    for (const m of mobs) dropShadow(mixTo(m.prev, m.p, t), cam, m.size ? m.size * 0.25 : m.baby < 0 ? SHADOW[m.kind] * 0.5 : SHADOW[m.kind]);
     for (const c of carts) dropShadow(mixTo(c.prev, c.p, t), cam, c.boat ? 0.8 : 0.7);
     for (const d of drops) { const p = mixTo(d.prev, d.p, t); dropShadow([p[0], p[1] - HALF, p[2]], cam, 0.15, 0.75); }
     for (const o of orbs) dropShadow(mixTo(o.prev, o.p, t), cam, 0.15, 0.75);
@@ -10595,7 +10701,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   // ==== 存取 ====
   const lifeData = () => ({ time: dayTime, me: { hp: me.dead ? 0 : me.hp, food: me.food, sat: me.sat, tired: me.tired, timer: me.timer, air: me.air, fire: me.fire, level: me.level, xp: me.xp, score: me.score, regen: me.regen, absorb: me.absorb, absorbing: me.absorbing },
     carts: carts.map(c => ({ p: c.p, v: c.v, yaw: c.yaw, flip: c.flip, ...(c.boat ? { boat: true, seats: c.seats.map(r => r === "me" ? r : mobs.filter(m => !m.dying).indexOf(r)) } : null), ...(c.cargo ? { cargo: c.cargo, box: c.box, fuel: c.fuel, push: c.push } : null), rider: c.rider === "me" ? "me" : c.rider ? mobs.filter(m => !m.dying).indexOf(c.rider) : null })),
-    mobs: mobs.filter(m => !m.dying).map(m => ({ kind: m.kind, p: m.p, v: m.v, yaw: m.yaw, hp: m.hp, fire: m.fire, idle: m.idle, color: m.color, size: m.size, baby: m.baby, lay: m.lay, anger: m.anger, lit: m.lit, saddle: m.saddle, rider: m.rider === "me" ? "me" : m.rider ? mobs.filter(o => !o.dying).indexOf(m.rider) : undefined })), arrows: arrows.filter(a => a.stuck).map(a => ({ p: a.p, dir: a.dir, cell: a.cell, age: a.age, pick: a.pick })),
+    mobs: mobs.filter(m => !m.dying).map(m => ({ kind: m.kind, p: m.p, v: m.v, yaw: m.yaw, hp: m.hp, fire: m.fire, idle: m.idle, color: m.color, size: m.size, baby: m.baby, love: m.love, breedRest: m.breedRest, lay: m.lay, anger: m.anger, lit: m.lit, saddle: m.saddle, rider: m.rider === "me" ? "me" : m.rider ? mobs.filter(o => !o.dying).indexOf(m.rider) : undefined })), arrows: arrows.filter(a => a.stuck).map(a => ({ p: a.p, dir: a.dir, cell: a.cell, age: a.age, pick: a.pick })),
     orbs: orbs.map(o => ({ n: o.n, p: o.p, age: o.age })), signs: [...signs], jukes: [...jukes], arts: arts.map(a => ({ v: a.v, c: a.c, f: a.f })), chests: [...chests], dispensers: [...dispensers], furnaces: [...furnaces].map(([key, f]) => [key, { ...f, in: f.in[0], fuel: f.fuel[0], out: f.out[0] }]), primed: primed.map(o => ({ p: o.p, v: o.v, fuse: o.fuse })) });
   function loadLife(d) {
     const number = (v, or) => Number.isFinite(v) ? v : or;
