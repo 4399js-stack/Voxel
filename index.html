@@ -2825,6 +2825,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     spawnAt = [state()[0], state()[2]];
   }
   function newWorld(data) {
+    saveRevision++; // 切换/重载世界时，不再接收上一份快照的保存结果。
     resetPaths();
     setDim(data?.dim === 1 ? 1 : 0); dims = data?.dims ?? {}; warp = null; portalTime = portalGlow = portalWait = 0; drawPortalView();
     spawnAt = Array.isArray(data?.spawnAt) && data.spawnAt.every(Number.isFinite) ? data.spawnAt : null; bobber = null; hushAll();
@@ -2883,21 +2884,78 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     updateBar(); resetSimulation();
   }
   const snapshot = () => ({ dim, dims, spawnAt, id: worldId, dir: worldDir, played: lastPlayed, icon: worldIcon, name: worldName, gen, tall: true, flying, ...lifeData(), gift: 2, difficulty, levelLocked, commands: cheats, mode: creative ? "creative" : "survival", seed, inv, store, offhand: offhand[0], armor, loose: creative && !opened ? [] : [...grid, carried].filter(Boolean), herds: [...herds], extra, drops, falling, grown: [...grown], yaw, pitch, edits: [...edits], live: [...edits.live], spawners: [...spawners].map(([key, o]) => [key, { kind: o.kind, delay: o.delay }]), pos: [...state().subarray(0, 3)] });
-  // 正在玩的世界存在 localStorage（关网页时也来得及写），其余的世界存在 IndexedDB
-  const save = () => {
-    if (!worldId) return;
+  // 正在玩的世界存在 localStorage（关网页时也来得及写），其余的世界存在 IndexedDB。
+  // 定期保存使用后台序列化；手动交互、暂停、退出仍同步保存。版本号禁止旧结果盖掉新世界或新操作。
+  let saveRevision=0,saveWorker=null,pendingSave=null;
+  const saveStats={submitted:0,completed:0,stale:0,errors:0,workerMs:0};
+  function preserveOtherSave(id) {
     try {
-      // 另一个标签页换过世界：先把它的存档收好，再写自己的
-      if (![null, worldId].includes(localStorage.getItem(ID_KEY))) {
-        const other = JSON.parse(localStorage.getItem(SAVE_KEY));
-        if (other?.id && other.id !== worldId) worldStore(s => s.put(other)).catch(() => {});
+      if (![null, id].includes(localStorage.getItem(ID_KEY))) {
+        const other=JSON.parse(localStorage.getItem(SAVE_KEY));
+        if(other?.id&&other.id!==id)worldStore(s=>s.put(other)).catch(()=>{});
       }
     } catch {}
-    try { localStorage.setItem(SAVE_KEY, JSON.stringify(snapshot())); localStorage.setItem(ID_KEY, worldId); return; } catch {}
-    // 改动太多，localStorage 放不下：改存到 IndexedDB
-    const id = worldId;
-    worldStore(s => s.put(snapshot())).then(() => { localStorage.removeItem(SAVE_KEY); localStorage.setItem(ID_KEY, id); }).catch(() => {});
+  }
+  function persistSave(id,revision,text,data) {
+    if(id!==worldId||revision!==saveRevision)return false;
+    preserveOtherSave(id);
+    try {
+      if(typeof text!=="string")throw Error("No serialized save");
+      localStorage.setItem(SAVE_KEY,text);localStorage.setItem(ID_KEY,id);
+      return true;
+    } catch {}
+    // 存档过大时走 IndexedDB；旧事务完成时不得清除更新的存档。
+    try {
+      const frozen=typeof text==="string"?JSON.parse(text):data;
+      worldStore(s=>id===worldId&&revision===saveRevision?s.put(frozen):s.get(id)).then(()=>{
+        if(id===worldId&&revision===saveRevision){localStorage.removeItem(SAVE_KEY);localStorage.setItem(ID_KEY,id);}
+      }).catch(()=>{});
+    } catch {}
+    return true;
+  }
+  const save=()=>{
+    if(!worldId)return;
+    const id=worldId,revision=++saveRevision;
+    let data,text;try{data=snapshot();text=JSON.stringify(data);}catch{}
+    if(!data)return;
+    persistSave(id,revision,text,data);
   };
+  function saveWorkerMain(){
+    self.onmessage=({data})=>{
+      const from=performance.now();
+      try{self.postMessage({id:data.id,revision:data.revision,text:JSON.stringify(data.snapshot),ms:performance.now()-from});}
+      catch{self.postMessage({id:data.id,revision:data.revision,error:true});}
+    };
+  }
+  function stopSaveWorker(fallback=true){
+    const job=pendingSave;pendingSave=null;
+    saveWorker?.terminate();saveWorker=null;saveStats.errors++;
+    if(fallback&&job&&job.id===worldId&&job.revision===saveRevision)save();
+  }
+  function startSaveWorker(){
+    if(typeof Worker==="undefined"||(navigator.hardwareConcurrency||4)<4)return;
+    let url;
+    try{
+      url=URL.createObjectURL(new Blob([saveWorkerMain.toString()+"\nsaveWorkerMain();"],{type:"text/javascript"}));
+      const w=saveWorker=new Worker(url);
+      w.onmessage=({data})=>{
+        if(w!==saveWorker||!pendingSave||data.revision!==pendingSave.revision||data.id!==pendingSave.id)return;
+        if(data.error||typeof data.text!=="string"){stopSaveWorker();return;}
+        pendingSave=null;saveStats.workerMs+=data.ms;saveStats.completed++;
+        if(!persistSave(data.id,data.revision,data.text))saveStats.stale++;
+      };
+      w.onerror=w.onmessageerror=()=>{if(w===saveWorker)stopSaveWorker();};
+    }catch{stopSaveWorker();}finally{if(url)URL.revokeObjectURL(url);}
+  }
+  function savePeriodic(){
+    if(!worldId)return;
+    if(pendingSave){stopSaveWorker(false);save();return;}
+    if(!saveWorker){save();return;}
+    const id=worldId,revision=++saveRevision;
+    pendingSave={id,revision};
+    try{saveWorker.postMessage({id,revision,snapshot:snapshot()});saveStats.submitted++;}
+    catch{stopSaveWorker();}
+  }
   const worldStore = run => new Promise((resolve, reject) => {
     const open = indexedDB.open("voxel-dig-worlds", 1);
     open.onupgradeneeded = () => open.result.createObjectStore("worlds", { keyPath: "id" });
@@ -6438,13 +6496,13 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const inSight = (p, size, cam) => far(p, cam) < Math.min(video.view * 16, size * 64 * video.entity / 100);
   function buildDrops(cam) {
     lumpBatch.n = flatLoose.n = 0;
-    const t = acc / TICK, { falling, drops } = renderSnapshot.entities;
-    for (const f of falling) if (inSight([f.x, f.y, f.z], 0.98, cam)) {
+    const t = acc / TICK;
+    for (const f of renderCandidates("falling",cam,renderRange(0.98))) if (inSight([f.x, f.y, f.z], 0.98, cam)) {
       const y = f.prev + (f.y - f.prev) * t;
       if (!entityVisible([f.x+0.5,y,f.z+0.5],cam,0.8,1)) continue;
       lump(new Pose().move(f.x, y, f.z), f.b, lightAt(f.x, y + 0.98, f.z), true);
     }
-    for (const d of drops) if (inSight(d.p, 0.25, cam)) {
+    for (const d of renderCandidates("drops",cam,renderRange(0.25))) if (inSight(d.p, 0.25, cam)) {
       const p = d.prev.map((v, i) => v + (d.p[i] - v) * t), old = d.age + t;
       if (!entityVisible(p,cam,0.7,0.6)) continue;
       const base = new Pose().move(p[0], p[1] + Math.sin(old / 10 + d.spin) * 0.1 + 0.1 + 0.125, p[2]).rotY(old / 20 + d.spin);
@@ -10848,34 +10906,33 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
   }
   function buildShadows(t, cam) {
-    const { mobs, carts, drops, orbs, primed, falling } = renderSnapshot.entities;
     if (!video.shadows) return;
-    for (const m of mobs) dropShadow(mixTo(m.prev, m.p, t), cam, m.size ? m.size * 0.25 : m.baby < 0 ? SHADOW[m.kind] * 0.5 : SHADOW[m.kind]);
-    for (const c of carts) dropShadow(mixTo(c.prev, c.p, t), cam, c.boat ? 0.8 : 0.7);
-    for (const d of drops) { const p = mixTo(d.prev, d.p, t); dropShadow([p[0], p[1] - HALF, p[2]], cam, 0.15, 0.75); }
-    for (const o of orbs) dropShadow(mixTo(o.prev, o.p, t), cam, 0.15, 0.75);
-    for (const o of primed) dropShadow(mixTo(o.prev, o.p, t), cam, 0.5);
-    for (const f of falling) dropShadow([f.x + 0.5, f.prev + (f.y - f.prev) * t, f.z + 0.5], cam, 0.5);
+    for (const m of renderCandidates("mobs",cam,17)) dropShadow(mixTo(m.prev, m.p, t), cam, m.size ? m.size * 0.25 : m.baby < 0 ? SHADOW[m.kind] * 0.5 : SHADOW[m.kind]);
+    for (const c of renderCandidates("carts",cam,17)) dropShadow(mixTo(c.prev, c.p, t), cam, c.boat ? 0.8 : 0.7);
+    for (const d of renderCandidates("drops",cam,17)) { const p = mixTo(d.prev, d.p, t); dropShadow([p[0], p[1] - HALF, p[2]], cam, 0.15, 0.75); }
+    for (const o of renderCandidates("orbs",cam,17)) dropShadow(mixTo(o.prev, o.p, t), cam, 0.15, 0.75);
+    for (const o of renderCandidates("primed",cam,17)) dropShadow(mixTo(o.prev, o.p, t), cam, 0.5);
+    for (const f of renderCandidates("falling",cam,17)) dropShadow([f.x + 0.5, f.prev + (f.y - f.prev) * t, f.z + 0.5], cam, 0.5);
     if (view && !renderSnapshot.dead) dropShadow(renderPos, cam, 0.5);
   }
   function buildEntities(t, cam, r, up) {
-    const { mobs, carts, arrows, shots, fireballs, primed, orbs, puffs } = renderSnapshot.entities;
+    const { puffs } = renderSnapshot.entities;
     drawnMobs = 0; shadowMesh.n = 0; buildShadows(t, cam);
     maskMesh.n = boxBatch.n = mobMesh.n = glowMesh.n = signMesh.n = fireMesh.n = 0;
     const view3 = [unit([r[0], 0, r[2]]), up], face3 = [r, up];
-    for (const m of mobs) if (inSight(m.p, (typeOf(m).w * 2 + typeOf(m).h) / 3, cam)) {
+    for (const m of renderCandidates("mobs",cam,video.view*16)) if (inSight(m.p, (typeOf(m).w * 2 + typeOf(m).h) / 3, cam)) {
       const p=mixTo(m.prev,m.p,t), T=typeOf(m), r=Math.max(T.w,T.h)+0.4;
       if (m.kind === "ghast" ? entityVisible([p[0], p[1] - 4, p[2]], cam, 3.2, 8.8) : entityVisible(p,cam,r,T.h+0.7)) { drawMob(m,t,view3); drawnMobs++; }
     }
-    for (const c of carts) if (inSight(c.p, 1, cam) && entityVisible(mixTo(c.prev, c.p, t), cam, 1, 1)) drawCart(c, t);
-    for (const a of arrows) if (inSight(a.p, 5, cam) && entityVisible(mixTo(a.prev,a.p,t),cam,0.8,0.2)) drawArrow(a,t);
-    for (const a of shots) if (a.age >= 2 || far(a.p, cam) >= 3.5) { const p = mixTo(a.prev, a.p, t); if (inSight(p, 0.5, cam) && entityVisible(p, cam, 0.4, 0.5)) sprite(mobMesh, [p[0], p[1] + 0.125, p[2]], 0.25, [a.kind ? 16 : 0, 32, 16], hiLayer(SLIME_LAYER), face3, levelsAt(...p)); }
-    for (const a of fireballs) if (a.age >= 1) { const p = mixTo(a.prev, a.p, t); if (inSight(p, 1, cam) && entityVisible(p, cam, 0.8, 1.2)) sprite(mobMesh, [p[0], p[1] + 0.375, p[2]], 0.75, [40, 48, 16], hiLayer(CHICKEN_LAYER), face3); }
+    for (const c of renderCandidates("carts",cam,renderRange(1))) if (inSight(c.p, 1, cam) && entityVisible(mixTo(c.prev, c.p, t), cam, 1, 1)) drawCart(c, t);
+    for (const a of renderCandidates("arrows",cam,renderRange(5))) if (inSight(a.p, 5, cam) && entityVisible(mixTo(a.prev,a.p,t),cam,0.8,0.2)) drawArrow(a,t);
+    for (const a of renderCandidates("shots",cam,renderRange(0.5))) if (a.age >= 2 || far(a.p, cam) >= 3.5) { const p = mixTo(a.prev, a.p, t); if (inSight(p, 0.5, cam) && entityVisible(p, cam, 0.4, 0.5)) sprite(mobMesh, [p[0], p[1] + 0.125, p[2]], 0.25, [a.kind ? 16 : 0, 32, 16], hiLayer(SLIME_LAYER), face3, levelsAt(...p)); }
+    for (const a of renderCandidates("fireballs",cam,renderRange(1))) if (a.age >= 1) { const p = mixTo(a.prev, a.p, t); if (inSight(p, 1, cam) && entityVisible(p, cam, 0.8, 1.2)) sprite(mobMesh, [p[0], p[1] + 0.375, p[2]], 0.75, [40, 48, 16], hiLayer(CHICKEN_LAYER), face3); }
     for (const a of arts) { const { w, h } = artPlace(a), [lo, hi] = artBox(a), mid = lo.map((v, i) => (v + hi[i]) / 2); if (far(mid, cam) < 64 * Math.max(1, Math.sqrt(w * h) / 1.5) && entityVisible([mid[0], lo[1], mid[2]], cam, w / 2 + 0.1, h)) drawArt(a); }
     for (const key of chests.keys()) { const c = key.split(",").map(Number); if (far(c, cam) < 64 && isChest(blockAt(...c)) && entityVisible([c[0] + 0.5, c[1], c[2] + 0.5], cam, 0.8, 1.2)) drawChest(key, t); }
     for (const [key, o] of spawners) { const c = key.split(",").map(Number); if (far(c, cam) < 64 && blockAt(...c) === SPAWNER && entityVisible([c[0] + 0.5, c[1], c[2] + 0.5], cam, 0.8, 1)) drawSpawner(key, o, t, view3); }
     // 点着的 TNT：每 5 刻闪一次白，最后 10 刻鼓起来
-    for (const o of primed) if (inSight(o.p, 0.98, cam)) {
+    for (const o of renderCandidates("primed",cam,renderRange(0.98))) if (inSight(o.p, 0.98, cam)) {
       const p=mixTo(o.prev,o.p,t);
       if (!entityVisible(p,cam,1.1,1.4)) continue;
       const left = o.fuse - t + 1, swell = left < 10 ? 1 + clamp(1 - left / 10, 0, 1) ** 4 * 0.3 : 1, lit = levelsAt(p[0], p[1] + 0.5, p[2]);
@@ -10894,7 +10951,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
     near.sort((a, b) => a[0] - b[0]);
     for (const [, key, o] of near.slice(0, 256)) drawSign(key, o);
-    for (const o of orbs) if (inSight(o.p, 0.5, cam)) { const p = mixTo(o.prev, o.p, t), i = 10 - ORB_SIZES.indexOf(o.n); if (!entityVisible(p,cam,0.4,0.4)) continue; sprite(glowMesh, [p[0], p[1] + 0.1 + 0.15, p[2]], 0.15, [i % 4 * 16, (i >> 2) * 16, 16], 6, face3); }
+    for (const o of renderCandidates("orbs",cam,renderRange(0.5))) if (inSight(o.p, 0.5, cam)) { const p = mixTo(o.prev, o.p, t), i = 10 - ORB_SIZES.indexOf(o.n); if (!entityVisible(p,cam,0.4,0.4)) continue; sprite(glowMesh, [p[0], p[1] + 0.1 + 0.15, p[2]], 0.15, [i % 4 * 16, (i >> 2) * 16, 16], 6, face3); }
     for (const q of puffs) {
       const p = mixTo(q.prev, q.p, t);
       if (!entityVisible(p,cam,Math.max(0.5,q.size),Math.max(0.5,q.size))) continue;
@@ -11578,6 +11635,107 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     return { reset, sync, wake, alpha, stats: () => ({ ticks, droppedMs, pendingMs: debt, running }) };
   }
   const simulationActive = () => !document.hidden && !busy && (playing || invOpen || liveScreen());
+  // 渲染专用空间索引：每个逻辑快照最多提交一份，Worker 只读取传来的坐标。
+  // 按当前格子分组，包围盒覆盖前后两个位置；插值时不会错误剔除快速移动的实体。
+  function buildRenderIndex(rows) {
+    const groups = new Map(), loose = [];
+    for (let i=0;i<rows.length;i+=6) {
+      const id=i/6, x=rows[i],y=rows[i+1],z=rows[i+2];
+      if(!Number.isFinite(x)||!Number.isFinite(y)||!Number.isFinite(z)||
+         !Number.isFinite(rows[i+3])||!Number.isFinite(rows[i+4])||!Number.isFinite(rows[i+5])) { loose.push(id); continue; }
+      const key=Math.floor(x/16)+","+Math.floor(y/16)+","+Math.floor(z/16);
+      let g=groups.get(key);
+      if(!g)groups.set(key,g={lo:[x,y,z],hi:[x,y,z],ids:[]});
+      for(let k=0;k<3;k++){
+        g.lo[k]=Math.min(g.lo[k],rows[i+k],rows[i+3+k]);
+        g.hi[k]=Math.max(g.hi[k],rows[i+k],rows[i+3+k]);
+      }
+      g.ids.push(id);
+    }
+    const bounds=new Float64Array(groups.size*6), offsets=new Uint32Array(groups.size+1), ids=new Uint32Array(rows.length/6-loose.length);
+    let at=0,n=0;
+    for(const g of groups.values()){
+      bounds.set(g.lo,n*6);bounds.set(g.hi,n*6+3);
+      offsets[n++]=at;ids.set(g.ids,at);at+=g.ids.length;
+    }
+    offsets[n]=at;
+    return {bounds,offsets,ids,loose:Uint32Array.from(loose)};
+  }
+  function queryRenderIndex(index,cam,radius) {
+    const chosen=Array.from(index.loose),{bounds,offsets,ids}=index,r2=radius*radius;
+    for(let i=0;i<offsets.length-1;i++){
+      let d=0;
+      for(let k=0;k<3;k++){const a=bounds[i*6+k],b=bounds[i*6+k+3],v=cam[k];d+=(v<a?a-v:v>b?v-b:0)**2;}
+      if(d>r2)continue;
+      for(let j=offsets[i];j<offsets[i+1];j++)chosen.push(ids[j]);
+    }
+    // 保持原来的绘制顺序，避免透明对象发生变化。
+    if(chosen.length===ids.length+index.loose.length)return null;
+    return chosen.sort((a,b)=>a-b);
+  }
+  function renderIndexWorkerMain(){
+    self.onmessage=({data})=>{
+      const from=performance.now(),index={},transfer=[];
+      for(const [key,rows] of Object.entries(data.rows)){
+        const result=index[key]=buildRenderIndex(rows);
+        for(const v of Object.values(result))transfer.push(v.buffer);
+      }
+      self.postMessage({id:data.id,index,ms:performance.now()-from},transfer);
+    };
+  }
+  const renderIndexNames=["mobs","carts","arrows","shots","fireballs","primed","orbs","falling","drops"];
+  const renderIndexStats={submitted:0,completed:0,stale:0,errors:0,workerMs:0,bytes:0,queries:0,skipped:0};
+  let renderIndexWorker=null,renderIndexJob=null,renderIndexResult=null,renderIndexSerial=0;
+  function stopRenderIndex(){
+    renderIndexWorker?.terminate();renderIndexWorker=null;renderIndexJob=null;renderIndexResult=null;renderIndexStats.errors++;
+  }
+  function startRenderIndex(){
+    if(typeof Worker==="undefined"||(navigator.hardwareConcurrency||4)<4)return;
+    let url;
+    try{
+      url=URL.createObjectURL(new Blob([buildRenderIndex.toString()+"\n"+renderIndexWorkerMain.toString()+"\nrenderIndexWorkerMain();"],{type:"text/javascript"}));
+      const w=renderIndexWorker=new Worker(url);
+      w.onmessage=({data})=>{
+        if(w!==renderIndexWorker||!renderIndexJob||data.id!==renderIndexJob.id)return;
+        const job=renderIndexJob;renderIndexJob=null;
+        renderIndexStats.completed++;renderIndexStats.workerMs+=data.ms;
+        if(job.snapshot!==renderSnapshot){renderIndexStats.stale++;return;}
+        renderIndexResult={snapshot:job.snapshot,index:data.index};
+      };
+      w.onerror=w.onmessageerror=()=>{if(w===renderIndexWorker)stopRenderIndex();};
+    }catch{stopRenderIndex();}finally{if(url)URL.revokeObjectURL(url);}
+  }
+  function dispatchRenderIndex(){
+    renderIndexResult=null;
+    if(renderIndexJob&&performance.now()-renderIndexJob.sent>1000)stopRenderIndex();
+    if(!renderIndexWorker||renderIndexJob)return;
+    const rows={},transfer=[];
+    for(const name of renderIndexNames){
+      const list=renderSnapshot.entities[name];
+      if(list.length<128)continue; // 小场景直接绘制，避免消息开销。
+      const a=rows[name]=new Float64Array(list.length*6);
+      for(let i=0;i<list.length;i++){
+        const o=list[i],at=i*6;
+        if(name==="falling"){a.set([o.x,o.y,o.z,o.x,o.prev,o.z],at);}
+        else {for(let k=0;k<3;k++){a[at+k]=o.p?.[k];a[at+3+k]=o.prev?.[k];}}
+      }
+      transfer.push(a.buffer);renderIndexStats.bytes+=a.byteLength;
+    }
+    if(!transfer.length)return;
+    renderIndexJob={id:++renderIndexSerial,snapshot:renderSnapshot,sent:performance.now()};
+    try{renderIndexWorker.postMessage({id:renderIndexSerial,rows},transfer);renderIndexStats.submitted++;}
+    catch{stopRenderIndex();}
+  }
+  function renderCandidates(name,cam,radius){
+    const list=renderSnapshot.entities[name],result=renderIndexResult;
+    if(result?.snapshot!==renderSnapshot||!result.index[name]||!Number.isFinite(radius)||radius<0||!cam.every(Number.isFinite))return list;
+    const indices=queryRenderIndex(result.index[name],cam,radius+1e-6);
+    renderIndexStats.queries++;
+    if(!indices)return list;
+    renderIndexStats.skipped+=list.length-indices.length;
+    return indices.map(i=>list[i]);
+  }
+  const renderRange = size => Math.min(video.view*16,size*64*video.entity/100);
   // 逻辑刻结束时一次性发布纯视觉数据，不把 AI 路径、碰撞、骑乘引用等交给渲染。
   const renderFields = {
     mobs: "p prev kind color size prevYaw yaw prevHead head prevPitch pitch prevLimb limb prevPhase phase age hurt dying baby prevFuse fuse prevSquish squish eat prevFlap flap prevSpread spread charge ride swing chase saddle draw fire".split(" "),
@@ -11627,6 +11785,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       }),
       mining:renderRecord(mining,renderFields.mining),clock
     });
+    dispatchRenderIndex();
   }
   function resetSimulation() {
     renderTarget = null; iconPending = false; saveTime = 0; resetPhysicsForecast();debugTargetLines=[];
@@ -11644,7 +11803,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     aim();
     const s = state();
     renderTarget = s[5] === 1 && !me.dead && !aimMob() && !aimCart() && !aimArt() ? [s[6], s[7], s[8]] : null;
-    if (++saveTime >= Math.round(3 / TICK)) { saveTime = 0; lastPlayed = Date.now(); save(); iconPending = true; }
+    if (++saveTime >= Math.round(3 / TICK)) { saveTime = 0; lastPlayed = Date.now(); savePeriodic(); iconPending = true; }
     publishRenderSnapshot(); if(debugOn)publishDebugTargets();
     physicsResults.clear(); dispatchPhysicsForecast();
     tickMs += (performance.now() - from - tickMs) * 0.05;
@@ -12222,10 +12381,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   let data = null;
   try { data = JSON.parse(localStorage.getItem(SAVE_KEY)); } catch {}
   if (!data) try { const id = localStorage.getItem(ID_KEY); if (id) data = await worldStore(s => s.get(id)) ?? null; } catch {}
-  startGrowing(); startCulling(); startPathWorkers(); startPhysicsWorker();
+  startGrowing(); startCulling(); startPathWorkers(); startPhysicsWorker(); startRenderIndex(); startSaveWorker();
   try { newWorld(data); } catch { newWorld(); }
   addEventListener("pagehide", save);
-  window.__game = { get logicStats() { return {...logicStats, workers:pathWorkers.length, ready:pathWorkers.filter(w=>w.ready).length, queued:pathQueue.size, busy:pathWorkers.filter(w=>w.job).length}; }, get terrainStats() { return {...terrainStats, regions:regions.size, growing:growing.size, uploadRate:uploads.rate, frameCpuMs:lastCpuFrame, workBudgetMs:frameHeadroom}; }, wasm, walk, state, get drops() { return drops; }, get mining() { return mining; }, get fov() { return opt.fov * fovMod; }, hand, get physicsStats() { return {...physicsStats,ready:physicsReady,pending:physicsPending?.rows.length??0,cached:[...physicsResults.values()].reduce((n,m)=>n+m.size,0)}; }, get simulationStats() { return { ...simulationClock.stats(), driver: simulationDriver, targetTPS: 1 / TICK }; }, step: n => { while (n--) simulationStep(); simulationClock.reset(); sampleRenderPose(performance.now() + TICK * 1000); }, get tileSize() { return tiles.width; }, openInv, closeInv, drawInv, BLOCKS, TABS, get carried() { return carried; }, get creative() { return creative; }, set creative(v) { creative = v; }, get tab() { return tab; }, get store() { return store; }, items, pickBlock, get sprinting() { return sprint; }, place, get inv() { return inv; }, look: (y, p) => { yaw = y; pitch = p; }, view: v => { view = v; }, get bodyYaw() { return bodyYaw; } };
+  window.__game = { get logicStats() { return {...logicStats, workers:pathWorkers.length, ready:pathWorkers.filter(w=>w.ready).length, queued:pathQueue.size, busy:pathWorkers.filter(w=>w.job).length}; }, get terrainStats() { return {...terrainStats, regions:regions.size, growing:growing.size, uploadRate:uploads.rate, frameCpuMs:lastCpuFrame, workBudgetMs:frameHeadroom}; }, wasm, walk, state, get drops() { return drops; }, get mining() { return mining; }, get fov() { return opt.fov * fovMod; }, hand, get physicsStats() { return {...physicsStats,ready:physicsReady,pending:physicsPending?.rows.length??0,cached:[...physicsResults.values()].reduce((n,m)=>n+m.size,0)}; }, get simulationStats() { return { ...simulationClock.stats(), driver: simulationDriver, targetTPS: 1 / TICK }; }, get renderIndexStats() { return {...renderIndexStats,online:!!renderIndexWorker,pending:!!renderIndexJob}; }, get saveStats() { return {...saveStats,online:!!saveWorker,pending:!!pendingSave}; }, step: n => { while (n--) simulationStep(); simulationClock.reset(); sampleRenderPose(performance.now() + TICK * 1000); }, get tileSize() { return tiles.width; }, openInv, closeInv, drawInv, BLOCKS, TABS, get carried() { return carried; }, get creative() { return creative; }, set creative(v) { creative = v; }, get tab() { return tab; }, get store() { return store; }, items, pickBlock, get sprinting() { return sprint; }, place, get inv() { return inv; }, look: (y, p) => { yaw = y; pitch = p; }, view: v => { view = v; }, get bodyYaw() { return bodyYaw; } };
   $("msg").textContent = "";
   openScreen("title");
   getPackingWorkers();
