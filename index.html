@@ -3986,7 +3986,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       if (!awake([f.x, 0, f.z])) continue;
       f.time++;
       f.v -= 0.04;
-      const x = f.x + 0.5, z = f.z + 0.5, got = wasm.slide_axis(x - 0.49, f.y, z - 0.49, x + 0.49, f.y + 0.98, z + 0.49, 1, f.v), landed = got !== f.v;
+      const x = f.x + 0.5, z = f.z + 0.5;
+      const forecast = physicsResults.size ? takePhysicsForecast(f,1,physicsInput([x-0.49,f.y,z-0.49],[x+0.49,f.y+0.98,z+0.49],[0,f.v,0])) : null;
+      if(!forecast)physicsStats.fallbacks++;
+      const got = forecast ? forecast[1] : wasm.slide_axis(x - 0.49, f.y, z - 0.49, x + 0.49, f.y + 0.98, z + 0.49, 1, f.v), landed = got !== f.v;
       f.y += got; f.v *= 0.98;
       const y = Math.floor(f.y + 1e-6);
       if (landed) {
@@ -10978,6 +10981,189 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
 
   // ---- 主循环 ----
   let last = performance.now(), saveTime = 0;
+  // ---- 并行碰撞预测：独立 WASM 实例，只读区块版本，主线程保持唯一写入者 ----
+  // 下一刻的纯碰撞计算提前进行；真正移动前必须逐项校验输入和地形。
+  function createPhysicsReplica(w) {
+    const NY=24,PAGE=4096,MAX=256,slots=w.slot_limit();
+    w.start();
+    const empty=new Int32Array(w.memory.buffer,w.world_ptr(),1)[0];
+    const base=w.memory.buffer.byteLength;
+    w.memory.grow(Math.ceil(MAX*2*PAGE/65536));
+    const mem=new Uint8Array(w.memory.buffer),block=new Int32Array(w.memory.buffer,w.world_ptr(),slots*NY),
+      ext=new Int32Array(w.memory.buffer,w.ext_ptr(),slots*NY),stamps=new Uint32Array(w.memory.buffer,w.stamp_ptr(),slots*NY),
+      lookup=new Int16Array(w.memory.buffer,w.table_ptr(),65536),sx=new Int32Array(w.memory.buffer,w.slot_x_ptr(),slots),
+      sz=new Int32Array(w.memory.buffer,w.slot_z_ptr(),slots),jobs=new Float64Array(w.memory.buffer,w.jobs_ptr(),1024*16);
+    let oldKeys=[],revision=0;
+    const cache=new Map();
+    return function solve(data) {
+      if(data.sections.length>MAX||data.columns.length>MAX||data.inputs.length>512)throw Error("Physics snapshot too large");
+      const keep=new Set(data.sections.map(row=>row[0]));
+      for(const key of cache.keys())if(!keep.has(key))cache.delete(key);
+      for(const [key,token,b,e] of data.updates)cache.set(key,{token,b,e});
+      for(const key of oldKeys)lookup[key]=-1;
+      oldKeys=[];
+      const cols=new Map();
+      for(const [cx,cz] of data.columns) {
+        const slot=cols.size,key=((cz&255)<<8)|(cx&255);
+        if(lookup[key]>=0)throw Error("Physics column alias");
+        lookup[key]=slot;oldKeys.push(key);cols.set(cx+","+cz,slot);
+        sx[slot]=cx;sz[slot]=cz;block.fill(empty,slot*NY,(slot+1)*NY);ext.fill(empty,slot*NY,(slot+1)*NY);
+      }
+      revision=(revision+1)>>>0||1;
+      for(let at=0;at<data.sections.length;at++) {
+        const [key,token,cx,k,cz]=data.sections[at],row=cache.get(key),slot=cols.get(cx+","+cz);
+        if(!row||row.token!==token||slot===undefined||k<0||k>=NY)throw Error("Physics snapshot missing page");
+        const i=slot*NY+k,ptr=base+at*2*PAGE,ep=ptr+PAGE;
+        if(row.b===0)block[i]=empty;
+        else { if(typeof row.b==="number")mem.fill(row.b,ptr,ptr+PAGE);else mem.set(row.b,ptr);block[i]=ptr; }
+        if(row.e){mem.set(row.e,ep);ext[i]=ep;}
+        stamps[i]=revision; // 即使缓存槽复用，碰撞位图也必须重新验证。
+      }
+      const out=new Float64Array(data.inputs.length*4),batch=[];
+      w.set_extras(0);
+      for(let i=0;i<data.inputs.length;i++) {
+        const [mode,input]=data.inputs[i];
+        if(mode===1)out[i*4+1]=w.slide_axis(input[0],input[1],input[2],input[3],input[4],input[5],1,input[7]);
+        else {jobs.set(input,batch.length*16);batch.push(i);}
+      }
+      if(batch.length)w.move_batch(batch.length);
+      for(let i=0;i<batch.length;i++)out.set(jobs.subarray(i*16+11,i*16+15),batch[i]*4);
+      return out;
+    };
+  }
+  function physicsWorkerMain() {
+    let solve;
+    self.onmessage=async({data})=>{
+      try {
+        if(data.kind==="init"){solve=createPhysicsReplica((await WebAssembly.instantiate(data.bytes)).instance.exports);self.postMessage({kind:"ready"});return;}
+        if(data.kind!=="predict"||!solve)throw Error("Physics Worker not ready");
+        const from=performance.now(),out=solve(data);
+        self.postMessage({kind:"result",id:data.id,epoch:data.epoch,out,ms:performance.now()-from},[out.buffer]);
+      }catch(err){self.postMessage({kind:"error",message:String(err)});}
+    };
+  }
+  // 使用与 C sweep/collect 相同的扫掠范围，并向下额外覆盖栅栏的碰撞盒。
+  function physicsBounds(input) {
+    const lo=[],hi=[];
+    for(let i=0;i<3;i++){
+      lo[i]=Math.floor(input[i]+Math.min(0,input[i+6])-1e-5)-(i===1?1:0);
+      hi[i]=Math.floor(input[i+3]+Math.max(0,input[i+6])+1e-5);
+      if(!Number.isSafeInteger(lo[i])||!Number.isSafeInteger(hi[i])||lo[i]<-2147483000||hi[i]>2147483000||hi[i]-lo[i]>32)return null;
+    }
+    return [lo,hi];
+  }
+  function physicsInput(lo,hi,v,buried=false) {
+    return [lo[0],lo[1],lo[2],hi[0],hi[1],hi[2],v[0],v[1],v[2],0,0,0,0,0,0,buried?1:0];
+  }
+  const physicsStats={submitted:0,completed:0,used:0,stale:0,misses:0,fallbacks:0,copyBytes:0,workerMs:0,errors:0};
+  let physicsWorker=null,physicsReady=false,physicsPending=null,physicsCache=new Map(),physicsResults=new Map(),
+    physicsEpoch=0,physicsId=0,physicsStarted=0;
+  function resetPhysicsForecast() {
+    physicsEpoch++;physicsResults.clear();physicsCache.clear();
+  }
+  function stopPhysicsWorker() {
+    physicsWorker?.terminate();physicsWorker=null;physicsReady=false;physicsPending=null;resetPhysicsForecast();physicsStats.errors++;
+  }
+  function startPhysicsWorker() {
+    if(typeof Worker==="undefined"||(navigator.hardwareConcurrency||4)<4)return;
+    let url;
+    try {
+      url=URL.createObjectURL(new Blob([createPhysicsReplica.toString()+"\n"+physicsWorkerMain.toString()+"\nphysicsWorkerMain();"],{type:"text/javascript"}));
+      const worker=physicsWorker=new Worker(url);physicsStarted=performance.now();
+      worker.onmessage=({data})=>{
+        if(physicsWorker!==worker)return;
+        if(data.kind==="ready"){physicsReady=true;return;}
+        const pending=physicsPending;
+        if(data.kind!=="result"||!pending||pending.id!==data.id||!ArrayBuffer.isView(data.out)||data.out.length!==pending.rows.length*4){stopPhysicsWorker();return;}
+        physicsPending=null;physicsStats.workerMs+=data.ms;physicsStats.completed+=pending.rows.length;
+        if(data.epoch!==physicsEpoch||pending.target<=clock){physicsStats.stale+=pending.rows.length;return;}
+        physicsResults.clear();
+        for(let i=0;i<pending.rows.length;i++){const row=pending.rows[i];physicsResults.set(row.object,{...row,target:pending.target,epoch:data.epoch,out:data.out.subarray(i*4,i*4+4)});}
+      };
+      worker.onerror=worker.onmessageerror=()=>{if(physicsWorker===worker)stopPhysicsWorker();};
+      worker.postMessage({kind:"init",bytes});
+    }catch{stopPhysicsWorker();}finally{if(url)URL.revokeObjectURL(url);}
+  }
+  function dispatchPhysicsForecast() {
+    const now=performance.now();
+    if(physicsWorker&&(!physicsReady&&now-physicsStarted>5000||physicsPending&&now-physicsPending.started>2000)){stopPhysicsWorker();return;}
+    if(!physicsReady||physicsPending||!physicsWorker)return;
+    if(falling.length+drops.length+orbs.length<8)return; // 少量物体直接算更便宜。
+    const rows=[],sections=new Map(),columns=new Map(),aliases=new Map();
+    function add(object,mode,input) {
+      if(rows.length>=512||sections.size>=256||performance.now()-now>3)return false;
+      const bounds=physicsBounds(input);if(!bounds)return true;
+      const [lo,hi]=bounds,local=[],newSections=new Map(),newColumns=new Map(),newAliases=new Map();
+      for(let cx=lo[0]>>4;cx<=hi[0]>>4;cx++)for(let cz=lo[2]>>4;cz<=hi[2]>>4;cz++){
+        const key=cx+","+cz,slot=slotAt(cx,cz),loaded=slot>=0;
+        local.push([cx,-1,cz,loaded]);
+        if(!loaded)continue;
+        const hash=((cz&255)<<8)|(cx&255),other=aliases.get(hash)??newAliases.get(hash);
+        if(other!==undefined&&other!==key)return true;
+        if(!columns.has(key)){newColumns.set(key,[cx,cz]);newAliases.set(hash,key);}
+        for(let k=Math.max(0,(lo[1]-MINY)>>4);k<=Math.min(NY-1,(hi[1]-MINY)>>4);k++){
+          const tok=navToken(cx,k,cz),id=cx+","+k+","+cz;
+          local.push([cx,k,cz,tok]);
+          if(!sections.has(id))newSections.set(id,[id,tok,cx,k,cz]);
+        }
+      }
+      if(sections.size+newSections.size>256||columns.size+newColumns.size>256)return true;
+      for(const [k,v] of newSections)sections.set(k,v);
+      for(const [k,v] of newColumns)columns.set(k,v);
+      for(const [k,v] of newAliases)aliases.set(k,v);
+      rows.push({object,mode,input,local});return true;
+    }
+    for(const f of falling)if(!f.done&&awake([f.x,0,f.z])){
+      const x=f.x+0.5,z=f.z+0.5;
+      if(!add(f,1,physicsInput([x-0.49,f.y,z-0.49],[x+0.49,f.y+0.98,z+0.49],[0,f.v-0.04,0])))break;
+    }
+    for(const d of drops)if(d.n&&awake(d.p)){
+      const {p,v}=d;
+      if(!add(d,0,physicsInput(p.map(x=>x-HALF),p.map(x=>x+HALF),[v[0],v[1]-0.04,v[2]],true)))break;
+    }
+    for(const o of orbs)if(!o.gone&&awake(o.p)){
+      const {p,v}=o;
+      if(!add(o,0,physicsInput([p[0]-0.25,p[1],p[2]-0.25],[p[0]+0.25,p[1]+0.5,p[2]+0.25],[v[0],v[1]-0.03,v[2]])))break;
+    }
+    if(!rows.length)return;
+    const updates=[],transfer=[],nextCache=new Map();
+    for(const row of sections.values()){
+      const [key,token,cx,k,cz]=row;nextCache.set(key,token);
+      if(physicsCache.get(key)===token)continue;
+      const i=slotAt(cx,cz)*NY+k,ptr=blockPage[i],ep=extPage[i],b=pageStamp[i]===0?mem[ptr]:mem.slice(ptr,ptr+4096),e=ep===snapshotDefaults[0]?null:mem.slice(ep,ep+4096);
+      for(const data of [b,e])if(data instanceof Uint8Array){transfer.push(data.buffer);physicsStats.copyBytes+=data.byteLength;}
+      updates.push([key,token,b,e]);
+    }
+    const id=++physicsId,epoch=physicsEpoch;
+    physicsPending={id,epoch,rows,target:clock+1,started:performance.now()};
+    try{
+      physicsWorker.postMessage({kind:"predict",id,epoch,sections:[...sections.values()],columns:[...columns.values()],updates,inputs:rows.map(r=>[r.mode,r.input])},transfer);
+      physicsCache=nextCache;physicsStats.submitted+=rows.length;
+    }catch{stopPhysicsWorker();}
+  }
+  function takePhysicsForecast(object,mode,input,at=0) {
+    const row=physicsResults.get(object);
+    if(!row){physicsStats.misses++;return null;}
+    physicsResults.delete(object);
+    if(row.epoch!==physicsEpoch||row.target!==clock||row.mode!==mode){physicsStats.stale++;return null;}
+    for(let i=0;i<11;i++)if(row.input[i]!==input[at+i]){physicsStats.stale++;return null;}
+    if(row.input[15]!==input[at+15]||!row.out.every(Number.isFinite)){physicsStats.stale++;return null;}
+    for(const [cx,k,cz,token] of row.local)if((k===-1?slotAt(cx,cz)>=0:navToken(cx,k,cz))!==token){physicsStats.stale++;return null;}
+    physicsStats.used++;return row.out;
+  }
+  const forecastOut=new Float64Array(JOBS*4),forecastMiss=new Uint16Array(JOBS);
+  function moveForecastBatch(objects,n) {
+    if(!physicsResults.size){physicsStats.fallbacks+=n;wasm.move_batch(n);return;}
+    let misses=0;
+    for(let i=0;i<n;i++){
+      const got=takePhysicsForecast(objects[i],0,jobs,i*16);
+      if(got)forecastOut.set(got,i*4);
+      else {forecastMiss[misses]=i;if(misses!==i)jobs.copyWithin(misses*16,i*16,i*16+16);misses++;}
+    }
+    if(misses){physicsStats.fallbacks+=misses;wasm.move_batch(misses);}
+    for(let i=0;i<misses;i++)forecastOut.set(jobs.subarray(i*16+11,i*16+15),forecastMiss[i]*4);
+    for(let i=0;i<n;i++)jobs.set(forecastOut.subarray(i*4,i*4+4),i*16+11);
+  }
   // ---- 碰撞：都在 WASM 里算（见 game.c 的“碰撞”），这里只管把盒子交过去、把结果取回来 ----
   const GAP = 1e-5;  // 容许这么大的舍入误差
   // 沿一个轴移动，返回不穿墙的最大位移
@@ -10996,7 +11182,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     for (let i = 0; i < list.length; ) {
       let n = 0;
       for (; i < list.length && n < JOBS; i++) if (put(list[i], n) !== false) from[n++] = list[i];
-      wasm.move_batch(n);
+      moveForecastBatch(from,n);
       for (let k = 0; k < n; k++) done(from[k], k * 16 + 11);
     }
     from.length = 0;
@@ -11257,7 +11443,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   const simulationActive = () => !document.hidden && !busy && (playing || invOpen || liveScreen());
   function resetSimulation() {
-    renderTarget = null; iconPending = false; saveTime = 0;
+    renderTarget = null; iconPending = false; saveTime = 0; resetPhysicsForecast();
     simulationClock?.reset();
   }
   function simulationStep() {
@@ -11273,6 +11459,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const s = state();
     renderTarget = s[5] === 1 && !me.dead && !aimMob() && !aimCart() && !aimArt() ? [s[6], s[7], s[8]] : null;
     if (++saveTime >= Math.round(3 / TICK)) { saveTime = 0; lastPlayed = Date.now(); save(); iconPending = true; }
+    physicsResults.clear(); dispatchPhysicsForecast();
     tickMs += (performance.now() - from - tickMs) * 0.05;
   }
   simulationClock = makeSimulationClock({ now: () => performance.now(), active: simulationActive, step: simulationStep, period: TICK * 1000 });
@@ -11834,10 +12021,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   let data = null;
   try { data = JSON.parse(localStorage.getItem(SAVE_KEY)); } catch {}
   if (!data) try { const id = localStorage.getItem(ID_KEY); if (id) data = await worldStore(s => s.get(id)) ?? null; } catch {}
-  startGrowing(); startCulling(); startPathWorkers();
+  startGrowing(); startCulling(); startPathWorkers(); startPhysicsWorker();
   try { newWorld(data); } catch { newWorld(); }
   addEventListener("pagehide", save);
-  window.__game = { get logicStats() { return {...logicStats, workers:pathWorkers.length, ready:pathWorkers.filter(w=>w.ready).length, queued:pathQueue.size, busy:pathWorkers.filter(w=>w.job).length}; }, get terrainStats() { return {...terrainStats, regions:regions.size, growing:growing.size, uploadRate:uploads.rate, frameCpuMs:lastCpuFrame, workBudgetMs:frameHeadroom}; }, wasm, walk, state, get drops() { return drops; }, get mining() { return mining; }, get fov() { return opt.fov * fovMod; }, hand, get simulationStats() { return { ...simulationClock.stats(), driver: simulationDriver, targetTPS: 1 / TICK }; }, step: n => { while (n--) simulationStep(); simulationClock.reset(); sampleRenderPose(performance.now() + TICK * 1000); }, get tileSize() { return tiles.width; }, openInv, closeInv, drawInv, BLOCKS, TABS, get carried() { return carried; }, get creative() { return creative; }, set creative(v) { creative = v; }, get tab() { return tab; }, get store() { return store; }, items, pickBlock, get sprinting() { return sprint; }, place, get inv() { return inv; }, look: (y, p) => { yaw = y; pitch = p; }, view: v => { view = v; }, get bodyYaw() { return bodyYaw; } };
+  window.__game = { get logicStats() { return {...logicStats, workers:pathWorkers.length, ready:pathWorkers.filter(w=>w.ready).length, queued:pathQueue.size, busy:pathWorkers.filter(w=>w.job).length}; }, get terrainStats() { return {...terrainStats, regions:regions.size, growing:growing.size, uploadRate:uploads.rate, frameCpuMs:lastCpuFrame, workBudgetMs:frameHeadroom}; }, wasm, walk, state, get drops() { return drops; }, get mining() { return mining; }, get fov() { return opt.fov * fovMod; }, hand, get physicsStats() { return {...physicsStats,ready:physicsReady,pending:physicsPending?.rows.length??0,cached:physicsResults.size}; }, get simulationStats() { return { ...simulationClock.stats(), driver: simulationDriver, targetTPS: 1 / TICK }; }, step: n => { while (n--) simulationStep(); simulationClock.reset(); sampleRenderPose(performance.now() + TICK * 1000); }, get tileSize() { return tiles.width; }, openInv, closeInv, drawInv, BLOCKS, TABS, get carried() { return carried; }, get creative() { return creative; }, set creative(v) { creative = v; }, get tab() { return tab; }, get store() { return store; }, items, pickBlock, get sprinting() { return sprint; }, place, get inv() { return inv; }, look: (y, p) => { yaw = y; pitch = p; }, view: v => { view = v; }, get bodyYaw() { return bodyYaw; } };
   $("msg").textContent = "";
   openScreen("title");
   getPackingWorkers();
