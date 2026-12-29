@@ -2182,6 +2182,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const TICK = 0.05;
   const pos = () => Array.from(state().subarray(0, 3));
   let prevPos = [0, 0, 0], renderPos = [0, 0, 0], acc = 0;
+  let simulationClock = null, renderTarget = null, iconPending = false, renderYaw = 0;
   let sprint = false, wasForward = false, tapWindow = 0, bob = 0, prevBob = 0, bobDist = 0, prevDist = 0;
   let fovMod = 1, prevFov = 1;
   // 手部状态：main 是物品抬起高度 0..1；pitch/yaw 是略微滞后的视角（转头时手会晃）
@@ -2878,7 +2879,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     yaw = data?.yaw ?? 0.8; pitch = data?.pitch ?? -0.35;
     hand.offItem = offhand[0]; hand.left = hand.prevLeft = 1;
     hand.item = inv[slot]; hand.main = hand.prevMain = 1; hand.last = inv[slot]?.b;
-    updateBar();
+    updateBar(); resetSimulation();
   }
   const snapshot = () => ({ dim, dims, spawnAt, id: worldId, dir: worldDir, played: lastPlayed, icon: worldIcon, name: worldName, gen, tall: true, flying, ...lifeData(), gift: 2, difficulty, levelLocked, commands: cheats, mode: creative ? "creative" : "survival", seed, inv, store, offhand: offhand[0], armor, loose: creative && !opened ? [] : [...grid, carried].filter(Boolean), herds: [...herds], extra, drops, falling, grown: [...grown], yaw, pitch, edits: [...edits], live: [...edits.live], spawners: [...spawners].map(([key, o]) => [key, { kind: o.kind, delay: o.delay }]), pos: [...state().subarray(0, 3)] });
   // 正在玩的世界存在 localStorage（关网页时也来得及写），其余的世界存在 IndexedDB
@@ -3252,7 +3253,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   // 蹲下时身高 1.5、眼高 1.27，站着是 1.8 和 1.62。瞄准立刻用新的眼高，镜头每刻走完剩下距离的一半
   let crouch = false, flying = false, eyeNow = 1.62, eyeBefore = 1.62;
   const eyeHeight = () => crouch ? 1.27 : 1.62;
-  const eye = () => [renderPos[0], renderPos[1] + eyeHeight(), renderPos[2]];
+  const eye = () => { const s = state(); return [s[0], s[1] + eyeHeight(), s[2]]; };
+  const renderEye = () => [renderPos[0], renderPos[1] + eyeBefore + (eyeNow - eyeBefore) * (acc / TICK), renderPos[2]];
   const aim = () => wasm.raycast(...eye(), ...forward(), creative ? 5 : REACH);
 
   // 挥手：6 刻一次，过半后才能重新开始（与原版相同）
@@ -4389,11 +4391,11 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     $("menu").classList.toggle("hidden", on);
     if (on) { atTitle = false; say(""); lastPlayed = Date.now(); }
     else { if (document.pointerLockElement) document.exitPointerLock(); resetInput(); save(); pausedAt = performance.now(); openScreen(atTitle ? "title" : "pause"); }
-    document.body.classList.toggle("atTitle", atTitle); document.body.classList.toggle("typing", typing());
+    document.body.classList.toggle("atTitle", atTitle); document.body.classList.toggle("typing", typing()); simulationClock?.sync();
   }
   function openScreen(name) {
     if (name === "title") splash = splash && screen === "title" ? splash : SPLASHES[Math.floor(Math.random() * SPLASHES.length)];
-    screen = name; document.activeElement?.blur(); document.body.classList.toggle("editTouch", name === "controls"); document.body.classList.toggle("typing", typing()); layoutMenu(); layoutTouch();
+    screen = name; document.activeElement?.blur(); document.body.classList.toggle("editTouch", name === "controls"); document.body.classList.toggle("typing", typing()); layoutMenu(); layoutTouch(); simulationClock?.sync();
   }
   // 标题右下角的黄色标语：斜 20 度，每秒跳动两下
   const SPLASHES = ["全是方块！", "小心虚空！", "沙子会掉下来！", "树苗会长大！", "别往脚下挖！", "基岩也能挖穿！", "水会流到低处！"];
@@ -5142,8 +5144,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   let busy = false;   // 正在换世界，不接受第二次点击
   async function whileBusy(run, failed) {
     if (busy) return;
-    busy = true;
-    try { await run(); } catch (err) { console.error(err); await openWorlds(); say(failed); layoutMenu(); } finally { busy = false; }
+    busy = true; simulationClock?.sync();
+    try { await run(); } catch (err) { console.error(err); await openWorlds(); say(failed); layoutMenu(); } finally { busy = false; simulationClock?.sync(); }
   }
   $("play").onclick = () => {
     if (screen !== "world") return enter();
@@ -5242,7 +5244,6 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   let digClicks = 0, useClicks = 0, pickClicks = 0, missTime = 0;
   function dig() { digHeld = true; digClicks++; }
   function clickTick() {
-    renderPos = pos();  // 瞄准用这一刻的位置
     aim();              // 一刻只瞄准一次，同一刻里的多次点击都针对同一个目标
     const s = state(), target = aimMob(), cart = target ? null : aimCart(), art = target || cart ? null : aimArt(), onBlock = s[5] === 1 && !target && !cart && !art;
     if (placeDelay > 0) placeDelay--;
@@ -6423,7 +6424,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   // 第一人称的手：变换顺序和数值按原版 ItemInHandRenderer。toWorld 把镜头坐标变到世界坐标
   function buildHand(bobPose, toWorld) {
     handMesh.n = flatHand.n = 0;
-    const t = acc / TICK, swing = swingAt(t), glow = lightAt(...eye()), lefty = !!opt.hand;
+    const t = acc / TICK, swing = swingAt(t), glow = lightAt(...renderEye()), lefty = !!opt.hand;
     const mid = (a, b) => 1 - (a + (b - a) * t), lowMain = mid(hand.prevMain, hand.main), lowOff = mid(hand.prevLeft, hand.left), isOff = o => !!o?.off !== lefty;   // isOff：这件事在左手上
     const g = isOff(hand) ? 0 : swing, root = Math.sqrt(g), arc = Math.sin(root * Math.PI), low = lefty ? lowOff : lowMain;
     const lag = (a, b, now) => (now - (a + (b - a) * t)) * 0.1;
@@ -6449,10 +6450,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
         .rotY(-(45 - Math.sin(g * g * Math.PI) * 20) * DEG).rotZ(20 * arc * DEG).rotX(-80 * arc * DEG).rotY(45 * DEG);
       if (isFlat(other)) {
         const p = isRod(other) ? held.move(0, 1.6 / 16, 0.8 / 16).rotY(90 * DEG).rotZ(25 * DEG).scale(0.68).move(-0.5, -0.5, -0.5) : held.move(-1.13 / 16, 3.2 / 16, 1.13 / 16).rotY((isTool(other) ? -90 : 90) * DEG).rotZ((isTool(other) ? 25 : -25) * DEG).scale(0.68).move(-0.5, -0.5, -0.5);
-        flatItem(flatHand, lookOf(other, !lefty), (x, y, z) => toWorld(p.at(x, y, z)), levelsAt(...eye()));
+        flatItem(flatHand, lookOf(other, !lefty), (x, y, z) => toWorld(p.at(x, y, z)), levelsAt(...renderEye()));
       } else {
         const p = held.rotY(-45 * DEG).scale(0.4).move(-0.5, -0.5, -0.5);
-        if (isModel(other)) flatItem(flatHand, other, (x, y, z) => toWorld(p.at(x, y, z)), levelsAt(...eye())); else cube(handMesh, (x, y, z) => toWorld(p.at(x, y, z)), other, null, glow);
+        if (isModel(other)) flatItem(flatHand, other, (x, y, z) => toWorld(p.at(x, y, z)), levelsAt(...renderEye())); else cube(handMesh, (x, y, z) => toWorld(p.at(x, y, z)), other, null, glow);
       }
     }
     if (block) {
@@ -6463,10 +6464,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
         .rotY((45 - Math.sin(g * g * Math.PI) * 20) * DEG).rotZ(-20 * arc * DEG).rotX(-80 * arc * DEG).rotY(-45 * DEG);
       if (isFlat(block)) {
         pose = (isRod(block) ? pose.move(0, 1.6 / 16, 0.8 / 16).rotY(90 * DEG) : pose.move(1.13 / 16, 3.2 / 16, 1.13 / 16).rotY(-90 * DEG)).rotZ(25 * DEG).scale(0.68).move(-0.5, -0.5, -0.5);
-        flatItem(flatHand, lookOf(block, lefty), (x, y, z) => toWorld(pose.at(x, y, z)), levelsAt(...eye()));
+        flatItem(flatHand, lookOf(block, lefty), (x, y, z) => toWorld(pose.at(x, y, z)), levelsAt(...renderEye()));
       } else {
       pose = pose.rotY(45 * DEG).scale(0.4).move(-0.5, -0.5, -0.5);
-      if (isModel(block)) flatItem(flatHand, block, (x, y, z) => toWorld(pose.at(x, y, z)), levelsAt(...eye())); else cube(handMesh, (x, y, z) => toWorld(pose.at(x, y, z)), block, null, glow);
+      if (isModel(block)) flatItem(flatHand, block, (x, y, z) => toWorld(pose.at(x, y, z)), levelsAt(...renderEye())); else cube(handMesh, (x, y, z) => toWorld(pose.at(x, y, z)), block, null, glow);
       }
     }
     if (!(lefty ? other : block)) {   // 主手空着：画手臂，左撇子的左右反过来
@@ -6981,9 +6982,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   function render(time) {
     resize();
-    let f = forward(), e = eye();
-    e[1] = renderPos[1] + eyeBefore + (eyeNow - eyeBefore) * (acc / TICK);
-    let r = [Math.cos(yaw), 0, Math.sin(yaw)];
+    let f = [Math.sin(renderYaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(renderYaw) * Math.cos(pitch)], e = renderEye();
+    let r = [Math.cos(renderYaw), 0, Math.sin(renderYaw)];
     let up = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
     if (view) {
       const side = view === 1 ? -1 : 1;  // 背面: 镜头在身后；正面: 在身前回望
@@ -7016,13 +7016,13 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       // 水下的雾随适应时间变亮、变远（30 秒到最好）；平原的水下视距是 96 x 0.85 格
       const seen = Math.min(1, vision / 100) * 0.6 + Math.max(0, Math.min(1, (vision - 100) / 500)) * 0.39999998;
       const deep = (landAt(cam[0], cam[2]) === SWAMP ? [35, 35, 23] : [5, 5, 51]).map(v => v / 255).map(v => v + (v / 0.2 - v) * seen);
-      const [r1, g1, b1] = lightAt(...eye()), raw = Math.max(...levelsAt(...eye())) / 15;
+      const [r1, g1, b1] = lightAt(...renderEye()), raw = Math.max(...levelsAt(...renderEye())) / 15;
       m.set(within === WATER ? [...deep, 1, -8, 81.6 * Math.max(0.25, seen)] : within === LAVA ? [0.6, 0.1, 0, 2, 0.25, 1] : [0, 0, 0, 0, 0, 1], 36);
       m[42] = raw / (4 - 3 * raw);
       m[43] = Math.max(0, Math.min(1, (cam[1] - MINY) / 32)) ** 2;   // 离世界底部不到 32 格时，雾和天空越来越黑（原版普通世界的规则）
       m[27] = gen >= 5 ? 192.33 : 150;   // 云的高度：原版是 192.33；旧世界地面低，保持原来的高度
       m.set(fluidAnim.map(a => a[clock % a.length]), 44);
-      m.set([g1 / r1, b1 / r1, -yaw / DEG / 64, -pitch / DEG / 64, video.view * 16, video.bright / 100, video.clouds, video.cloudFar * 16], 48);
+      m.set([g1 / r1, b1 / r1, -renderYaw / DEG / 64, -pitch / DEG / 64, video.view * 16, video.bright / 100, video.clouds, video.cloudFar * 16], 48);
       m[31] = video.leaves ? 0 : 1;
       m[72] = video.fade / 20;
       // 天空色、雾色、日月；朝着朝霞或晚霞看时，雾也染上颜色
@@ -7034,22 +7034,17 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       m.set([...(dim ? NETHER_FOG : [120 / 255 * day, 167 / 255 * day, day]), stars, ...(dim ? NETHER_FOG : fog), dim ? 0 : shine * 0.95 + 0.05, sunX, Math.cos(a), moon, dim ? -1 : dawn, ...dawnColor, day], 56);
     }
     device.queue.writeBuffer(ubo, 0, m);
-    followPlayer();
-    if (pumpRan) pumpIdle = 0;
-    else if (++pumpIdle >= 3) {   // 两帧之间一直轮不到区块任务：在这一帧里做一点，再不行就自己生成
-      runTasks(performance.now() + workBudget(REBUILD_MS));
-      if (pumpIdle >= 8 && !settled) streamChunks(workBudget(LOAD_MS));
-    }
+    // 统计区块任务是否获得调度机会；应急任务在独立时钟中运行。
+    if (pumpRan) pumpIdle = 0; else pumpIdle++;
     pumpRan = false;
     updateSections(m, cam, within);   // 在主菜单里也先把玩家周围的区块准备好，进世界时不用等
     if (atTitle) return drawPanorama(time);
 
-    aim();
+    // 选中框只消费逻辑刻发布的目标，不在渲染过程中修改 WASM 射线状态。
     let lineCount = 0;
-    const s = state(), hit = s[5] === 1 && !aimMob() && !aimCart() && !aimArt() && !me.dead;
-    if (hit) {
+    if (renderTarget && !me.dead) {
       // 选中框：每条棱画成朝向镜头、线宽与原版相同（1920 宽时 2.5 像素）的细条
-      const v = [], p = [s[6], s[7], s[8]], boxes = boxesOf(wasm.get_block(...p), p[0], p[2], p[1]);
+      const v = [], p = renderTarget, boxes = boxesOf(wasm.get_block(...p), p[0], p[2], p[1]);
       const width = Math.max(2.5, canvas.width / 768) * th / canvas.height;
       for (const thick of opt.outline ? [2.8, 1] : [1]) for (const [a, ...local] of edgesOf(boxes)) {
         const ends = local.map(q => q.map((x, k) => x + p[k]));
@@ -7522,7 +7517,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const s = state();
     s[3] = s[4] = s[12] = s[13] = 0;
     fallen = 0; wet = dry(); vision = 0; crouch = false; eyeNow = eyeBefore = 1.62;
-    prevPos = pos(); renderPos = pos();
+    prevPos = pos(); renderPos = pos(); resetSimulation();
   }
   // 死亡画面、编辑告示牌和聊天时，世界照常运行
   function showScreen(name) {
@@ -11241,17 +11236,97 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     limb += (Math.min(1, moved * 4) - limb) * 0.4;
     phase += limb;
   }
-  function update(dt) {
-    if (warp) { warp = null; goThrough(); }
-    for (acc += dt; acc >= TICK; acc -= TICK) { const from = performance.now(); gameTick(); tickMs += (performance.now() - from - tickMs) * 0.05; }
-    const s = state(), t = acc / TICK;
-    renderPos = prevPos.map((v, i) => v + (s[i] - v) * t);
-    if (ride?.boat) {   // 坐在船上，视角跟着船转，最多偏开 105 度
-      const c = ride, turn = c.prevYaw + (c.yaw - c.prevYaw) * t;
-      if (c.seen !== undefined) yaw += turn - c.seen;
+  // 固定步长模拟时钟；与 requestAnimationFrame 无关。所有世界写入仍在主线程串行执行。
+  function makeSimulationClock({ now, active, step, period = 50, maxTicks = 10 }) {
+    let last = now(), debt = 0, running = false, epoch = 0, ticks = 0, droppedMs = 0;
+    function reset(at = now(), on = active()) { epoch++; running = on; last = at; debt = 0; }
+    function sync(at = now()) { if (active() !== running) reset(at); }
+    function wake(at = now()) {
+      if (!active()) { sync(at); last = at; return 0; }
+      if (!running) { reset(at, true); return 0; }
+      const total = debt + Math.max(0, at - last), cap = period * maxTicks;
+      last = at; droppedMs += Math.max(0, total - cap); debt = Math.min(cap, total);
+      const id = epoch; let n = 0;
+      while (debt >= period && n < maxTicks && active() && id === epoch) {
+        debt -= period; step(); ticks++; n++;
+      }
+      sync(now()); return n;
+    }
+    function alpha(at = now()) { return !running || !active() ? 1 : Math.max(0, Math.min(1, (debt + Math.max(0, at - last)) / period)); }
+    return { reset, sync, wake, alpha, stats: () => ({ ticks, droppedMs, pendingMs: debt, running }) };
+  }
+  const simulationActive = () => !document.hidden && !busy && (playing || invOpen || liveScreen());
+  function resetSimulation() {
+    renderTarget = null; iconPending = false; saveTime = 0;
+    simulationClock?.reset();
+  }
+  function simulationStep() {
+    const from = performance.now();
+    if (warp) { warp = null; goThrough(); return; }
+    gameTick();
+    if (ride?.boat) { // 船的权威朝向在逻辑刻推进；渲染仅插值
+      const c = ride, turn = c.yaw;
+      if (c.seen !== undefined) yaw += wrap(turn - c.seen);
       c.seen = turn; yaw = turn + clamp(wrap(yaw - turn), -105 * DEG, 105 * DEG);
     }
-    if ((saveTime += dt) > 3) { saveTime = 0; lastPlayed = Date.now(); takeIcon(); save(); }
+    aim();
+    const s = state();
+    renderTarget = s[5] === 1 && !me.dead && !aimMob() && !aimCart() && !aimArt() ? [s[6], s[7], s[8]] : null;
+    if (++saveTime >= Math.round(3 / TICK)) { saveTime = 0; lastPlayed = Date.now(); save(); iconPending = true; }
+    tickMs += (performance.now() - from - tickMs) * 0.05;
+  }
+  simulationClock = makeSimulationClock({ now: () => performance.now(), active: simulationActive, step: simulationStep, period: TICK * 1000 });
+  function sampleRenderPose(now) {
+    const t = simulationClock.alpha(now), s = state();
+    acc = t * TICK;
+    renderPos = prevPos.map((v, i) => v + (s[i] - v) * t);
+    renderYaw = yaw + (ride?.boat && ride.seen !== undefined ? wrap(ride.prevYaw - ride.yaw) * (1 - t) : 0);
+  }
+  // 独立 Worker 发出唤醒信号，确认后才发送下一个；避免主线程阻塞时消息堆积。
+  function simulationTimerWorker() {
+    let pending = false, next = performance.now() + 25;
+    function pulse() {
+      if (pending) return;
+      pending = true; postMessage("wake");
+    }
+    function schedule() {
+      const now = performance.now();
+      next = Math.max(next + 25, now + 1);
+      setTimeout(pulse, Math.max(0, next - now));
+    }
+    onmessage = e => { if (e.data === "ack" && pending) { pending = false; schedule(); } };
+    setTimeout(pulse, 25);
+  }
+  let simulationDriver = "stopped";
+  function startSimulation() {
+    let worker = null, timer = null, url = null;
+    const wake = () => {
+      simulationClock.wake(performance.now());
+      if (document.hidden || busy) return;
+      followPlayer();
+      if (pumpIdle >= 3 && !pumpRan) { // 渲染间隙不足时也保证区块任务推进
+        runTasks(performance.now() + Math.max(0.5, Math.min(REBUILD_MS, frameHeadroom)));
+        if (pumpIdle >= 8 && !settled) streamChunks(Math.max(0.5, Math.min(LOAD_MS, frameHeadroom)));
+      }
+    };
+    function fallback() {
+      if (worker) { worker.terminate(); worker = null; }
+      if (url) { URL.revokeObjectURL(url); url = null; }
+      if (timer !== null) return;
+      simulationDriver = "timer";
+      const pulse = () => { try { wake(); } finally { timer = setTimeout(pulse, 25); } };
+      timer = setTimeout(pulse, 25);
+    }
+    try {
+      url = URL.createObjectURL(new Blob(["(" + simulationTimerWorker.toString() + ")()"], { type: "text/javascript" }));
+      worker = new Worker(url);
+      worker.onmessage = e => { if (e.data === "wake") { try { wake(); } finally { worker?.postMessage("ack"); } } };
+      worker.onerror = fallback; worker.onmessageerror = fallback;
+      simulationDriver = "worker-clock";
+      URL.revokeObjectURL(url); url = null;
+    } catch { fallback(); }
+    document.addEventListener("visibilitychange", () => simulationClock.sync());
+    simulationClock.reset();
   }
   // 最大帧率；一分钟没有操作降到 30 帧，十分钟降到 10 帧（原版规则）
   // ==== F3 调试画面：排版和每行的写法按原版，只列这里真有的数据 ====
@@ -11491,7 +11566,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (ride) letOff(ride, "me");
     const s = state();
     s.set(p); s[3] = s[4] = s[12] = s[13] = 0;
-    fallen = 0; prevPos = pos(); renderPos = pos(); nearby(2);
+    fallen = 0; prevPos = pos(); renderPos = pos(); nearby(2); resetSimulation();
   }
   // 换掉一格：箱子里的东西和告示牌上的字跟着没了
   function putCell(x, y, z, b, kind = null) {
@@ -11739,15 +11814,15 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const cap = frameCap(now);
     if (now > last && now < nextFrame - 2) return requestAnimationFrame(frame);
     nextFrame = Math.max(now, Math.min(nextFrame, now) + 1000 / cap);
-    // 一帧最多补 10 刻，与原版相同
-    const interval = now - last, dt = Math.min(0.5, Math.max(0, interval / 1000));
+    const interval = now - last;
     last = now;
     frameWorkStart=performance.now();
     const target=1000/Math.min(120,Number.isFinite(cap)?cap:120);
     frameHeadroom=Math.max(1,Math.min(8,frameHeadroom+(target-lastCpuFrame)*0.12));
     planUploads(interval,target);
-    if (playing || invOpen || liveScreen()) update(dt);
+    sampleRenderPose(now);
     render(now / 1000);
+    if (iconPending) { iconPending = false; takeIcon(); }
     if (++fpsCount && now - fpsTime >= 1000) { fps = Math.round(fpsCount * 1000 / (now - fpsTime)); fpsCount = 0; fpsTime = now; }
     drawDebug(now); drawChat(now); drawName(); drawSwing(); moveSplash(now); blinkCaret(now);
     if (invOpen && invDirty) drawInv();
@@ -11762,12 +11837,13 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   startGrowing(); startCulling(); startPathWorkers();
   try { newWorld(data); } catch { newWorld(); }
   addEventListener("pagehide", save);
-  window.__game = { get logicStats() { return {...logicStats, workers:pathWorkers.length, ready:pathWorkers.filter(w=>w.ready).length, queued:pathQueue.size, busy:pathWorkers.filter(w=>w.job).length}; }, get terrainStats() { return {...terrainStats, regions:regions.size, growing:growing.size, uploadRate:uploads.rate, frameCpuMs:lastCpuFrame, workBudgetMs:frameHeadroom}; }, wasm, walk, state, get drops() { return drops; }, get mining() { return mining; }, get fov() { return opt.fov * fovMod; }, hand, step: n => { while (n--) gameTick(); renderPos = pos(); }, get tileSize() { return tiles.width; }, openInv, closeInv, drawInv, BLOCKS, TABS, get carried() { return carried; }, get creative() { return creative; }, set creative(v) { creative = v; }, get tab() { return tab; }, get store() { return store; }, items, pickBlock, get sprinting() { return sprint; }, place, get inv() { return inv; }, look: (y, p) => { yaw = y; pitch = p; }, view: v => { view = v; }, get bodyYaw() { return bodyYaw; } };
+  window.__game = { get logicStats() { return {...logicStats, workers:pathWorkers.length, ready:pathWorkers.filter(w=>w.ready).length, queued:pathQueue.size, busy:pathWorkers.filter(w=>w.job).length}; }, get terrainStats() { return {...terrainStats, regions:regions.size, growing:growing.size, uploadRate:uploads.rate, frameCpuMs:lastCpuFrame, workBudgetMs:frameHeadroom}; }, wasm, walk, state, get drops() { return drops; }, get mining() { return mining; }, get fov() { return opt.fov * fovMod; }, hand, get simulationStats() { return { ...simulationClock.stats(), driver: simulationDriver, targetTPS: 1 / TICK }; }, step: n => { while (n--) simulationStep(); simulationClock.reset(); sampleRenderPose(performance.now() + TICK * 1000); }, get tileSize() { return tiles.width; }, openInv, closeInv, drawInv, BLOCKS, TABS, get carried() { return carried; }, get creative() { return creative; }, set creative(v) { creative = v; }, get tab() { return tab; }, get store() { return store; }, items, pickBlock, get sprinting() { return sprint; }, place, get inv() { return inv; }, look: (y, p) => { yaw = y; pitch = p; }, view: v => { view = v; }, get bodyYaw() { return bodyYaw; } };
   $("msg").textContent = "";
   openScreen("title");
   getPackingWorkers();
   await applyPack();
   try { const saved = await withStore(s => s.get("current")); if (saved) await applyPack(saved); } catch {}
+  startSimulation();
   requestAnimationFrame(frame);
 }
 main().catch(err => { console.error(err); fail("启动失败：" + err.message); });
