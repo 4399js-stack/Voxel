@@ -10106,16 +10106,30 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
     drops = drops.filter(d => !lying.has(d) || blast(d.p, d.p[0] - HALF, d.p[1] - HALF, d.p[2] - HALF, d.p[0] + HALF, d.p[1] + HALF, d.p[2] + HALF) === 0);
     if (mob && !law.mob_griefing) { broken.clear(); hollow.clear(); }   // 不许生物搞破坏：只伤人，不炸方块也不点火
-    for (const [, c] of broken) {
+    // 和原版一样，一次爆炸里炸出来的同种东西叠在一起再掉，每堆最多 16 个；方块先打乱，各堆才不会都落在一个角上
+    const cells = [...broken.values()], piles = [];
+    for (let i = cells.length - 1; i > 0; i--) { const j = rnd(i + 1); [cells[i], cells[j]] = [cells[j], cells[i]]; }
+    const pile = d => {
+      for (const o of piles) if (o.b === d.b && (o.d ?? 0) === (d.d ?? 0) && o.n + d.n <= stackMax(d.b)) {
+        const k = Math.min(16 - o.n, d.n);
+        if (k > 0) { o.n += k; d.n -= k; }
+        if (!d.n) return;
+      }
+      piles.push(d);
+    };
+    for (const c of cells) {
       const b = blockAt(...c);
       if (!b || isFluid(b)) continue;
       if (b === TNT) { if (!ignite(...c, 10 + rnd(20))) changeBlock(...c, 0); continue; }   // 被炸到的 TNT 很快也会爆炸
       changeBlock(...c, 0);
       if (isChest(b) || isFurnace(b) || b === JUKEBOX || isDispenser(b)) spill(...c);
       const kept = !decay || Math.random() < 1 / power, loot = kept && !isCrop(b) ? blastLoot(b) : 0;
+      const from = drops.length;
       if (kept && isCrop(b)) shed(b, ...c);
       if (loot) { dropBlock(loot, ...c, b); if (isDouble(b)) dropLoot(loot, ...c); }
+      drops.splice(from).forEach(pile);
     }
+    drops.push(...piles);
     if (fiery) for (const c of [...broken.values(), ...hollow.values()]) if (!rnd(3) && inWorld(...c) && !blockAt(...c) && opaqueId(blockAt(c[0], c[1] - 1, c[2]))) lightFire(...c);
     booms.push({ p: [...p], age: 0 });
   }
