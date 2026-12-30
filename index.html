@@ -6232,7 +6232,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
           ["oData", "遥测数据...", l, at(4), w], ["oCredits", "鸣谢与授权...", r, at(4), w], ["done", "完成", x, gh - 27, 200]] };
     }
     if (screen === "opPacks") return { text: [["选择资源包", 12], [message || (packSize ? `当前：自选材质包（${packSize}x${packSize}）` : "当前：默认材质"), 48]],
-      buttons: [["pack", "载入材质或音效...", x, 68, 200], ...(packSize || mobBank.size || digBank.size || itemBank.size || blockBank.size ? [["unpack", "恢复默认资源", x, 92, 200]] : []), ["done", "完成", x, gh - 27, 200]] };
+      buttons: [["pack", "载入材质或音效...", x, 68, 200], ...(packSize || mobBank.size || digBank.size || itemBank.size || blockBank.size || stepBank.size ? [["unpack", "恢复默认资源", x, 92, 200]] : []), ["done", "完成", x, gh - 27, 200]] };
     if (screen === "controls") {
       // 放在正上方；屏幕窄、会压到右上角那排按键时往下挪
       const w = Math.min(98, Math.floor((gw - 16) / 3)), left = Math.floor((gw - w * 3 - 8) / 2), k = guiPx / (devicePixelRatio || 1), row = touchDefaults(), last = row.tInv[1] < viewH() / 2 ? row.tInv : row.tDebug;
@@ -9232,7 +9232,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       p += 46 + nameLen + extra + note;
       const key = Object.keys(NEEDED).find(k => name.endsWith("assets/minecraft/textures/" + NEEDED[k]));
       const song = /assets\/minecraft\/sounds\/records\/(\w+)\.ogg$/.exec(name);
-      const voice = mobPattern.test(name) || digPattern.test(name) || itemPattern.test(name) || blockPattern.test(name);
+      const voice = mobPattern.test(name) || digPattern.test(name) || itemPattern.test(name) || blockPattern.test(name) || stepPattern.test(name);
       if (!key && !song && !voice) continue;
       const head = new DataView(await file.slice(local, local + 30).arrayBuffer());
       const at = local + 30 + head.getUint16(26, true) + head.getUint16(28, true);
@@ -9466,7 +9466,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       const found = await readZip(file);
       let count = 0, saved = true;
       for (const [pattern, install, id] of [
-        [blockPattern, useBlockPack, "blockAudio"], [itemPattern, useItemPack, "itemAudio"],
+        [stepPattern, useStepPack, "stepAudio"], [blockPattern, useBlockPack, "blockAudio"], [itemPattern, useItemPack, "itemAudio"],
         [digPattern, useDigPack, "digAudio"], [mobPattern, useMobPack, "mobAudio"]
       ]) {
         const clips = {};
@@ -9484,6 +9484,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   };
   $("unpack").onclick = async () => {
     await applyPack();
+    useStepPack(builtInStep);
+    try { await withStore(s => s.delete("stepAudio")); } catch {}
     useBlockPack(builtInBlock);
     try { await withStore(s => s.delete("blockAudio")); } catch {}
     useItemPack(builtInItem);
@@ -11742,13 +11744,47 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const key = BLOCKS[block]?.key;
     return key === "wet_sponge" ? "sponge/wet_sponge" : key;
   }
-  let walkedForSound = 0;
-  function surfaceStep(s, moved) {
-    if (!blockBank.size || !s[4] || flying || ride || crouch || spectating || moved > 1) { walkedForSound = 0; return; }
-    if ((walkedForSound += moved) < 1.65) return;
-    walkedForSound = 0;
-    const x = Math.floor(s[0]), y = Math.floor(s[1]-0.15), z = Math.floor(s[2]);
-    blockEffect(surfaceKey(blockAt(x,y,z)) + "/step", x,y,z,0.24);
+  const builtInStep = {};
+  const stepPattern = /(?:^|\/)step\/(cloth|coral|grass|gravel|ladder|sand|scaffold|snow|stone|wet_grass|wood)\d*\.ogg$/i;
+  const stepBank = new Map();
+  function useStepPack(files) {
+    stepBank.clear(); decodedMob.clear();
+    for (const [name, file] of Object.entries(files)) {
+      const match = stepPattern.exec(name.toLowerCase());
+      if (!match) continue;
+      if (!stepBank.has(match[1])) stepBank.set(match[1], []);
+      stepBank.get(match[1]).push(file);
+    }
+  }
+  function footClips(raw) {
+    if (!raw || isFluid(raw)) return;
+    if (isSnow(raw)) return stepBank.get("snow");
+    const id = itemOf(raw), key = BLOCKS[id]?.key || "";
+    const material = key.includes("scaffold") ? "scaffold" : blockMaterial(key);
+    return blockBank.get(surfaceKey(id) + "/step") || stepBank.get(material);
+  }
+  let walkedForSound = 0, climbingForSound = false;
+  function surfaceStep(s, moved, dy = 0) {
+    if ((!blockBank.size && !stepBank.size) || flying || ride || crouch || spectating ||
+        moved > 1 || Math.abs(dy) > 1 || hits(wet.water) || hits(wet.lava)) {
+      walkedForSound = 0; return;
+    }
+    const climbing = Math.abs(dy) > 0.001 && onLadder(s[0],s[1],s[2]);
+    if (climbing !== climbingForSound) { walkedForSound = 0; climbingForSound = climbing; }
+    if (!climbing && !s[4]) { walkedForSound = 0; return; }
+    const stride = climbing ? 0.95 : 1.65;
+    walkedForSound += climbing ? Math.abs(dy) : moved;
+    if (walkedForSound < stride) return;
+    walkedForSound -= stride;
+    const x = Math.floor(s[0]), y = Math.floor(s[1]), z = Math.floor(s[2]);
+    let list;
+    if (climbing) list = stepBank.get("ladder");
+    else {
+      const feet = blockAt(x,y,z);
+      const surface = isSnow(feet) || feet === COBWEB ? feet : blockAt(x,Math.floor(s[1]-0.08),z);
+      list = footClips(surface);
+    }
+    return playSpatialClip(list, [s[0],s[1],s[2]], 16, climbing ? 0.28 : 0.24, 1);
   }
   const itemPattern = /(?:^|\/)item\/(armor\/equip_(?:leather|chain|iron|gold|diamond)|book\/(?:open_flip|close_put)|bucket\/(?:empty|fill)(?:_lava)?|bonemeal\/bonemeal|dye\/dye|hoe\/till|plant\/crop)\d*\.ogg$/i;
   const itemBank = new Map();
@@ -11811,7 +11847,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
   }
   function enableMobAudio() {
-    if ((!mobBank.size && !digBank.size && !itemBank.size && !blockBank.size) || sound?.state === "running") return;
+    if ((!mobBank.size && !digBank.size && !itemBank.size && !blockBank.size && !stepBank.size) || sound?.state === "running") return;
     try {
       sound ??= new AudioContext();
       sound.resume().catch(() => {});
@@ -14486,7 +14522,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     dustTick();
     const s = state(), moved = Math.hypot(s[0] - prevPos[0], s[2] - prevPos[2]);
     prevBob = bob; prevDist = bobDist;
-    surfaceStep(s, moved);
+    surfaceStep(s, moved, s[1] - prevPos[1]);
     bobDist += moved * 0.6;
     bob += ((s[4] ? Math.min(0.1, Math.hypot(s[12], s[13])) : 0) - bob) * 0.4;
     handTick(); needleTick(); dialTick();
@@ -15461,6 +15497,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   useDigPack(builtInDig);
   useItemPack(builtInItem);
   useBlockPack(builtInBlock);
+  useStepPack(builtInStep);
+  try { const steps = await withStore(s => s.get("stepAudio")); if (steps) useStepPack(steps); } catch {}
   try { const pack = await withStore(s => s.get("blockAudio")); if (pack) useBlockPack(pack); } catch {}
   try { const clips = await withStore(s => s.get("itemAudio")); if (clips) useItemPack(clips); } catch {}
   try { const digs = await withStore(s => s.get("digAudio")); if (digs) useDigPack(digs); } catch {}
