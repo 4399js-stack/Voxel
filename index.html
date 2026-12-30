@@ -3504,7 +3504,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (hit.at === "more") return placeRecipe(hit.e, shift);
     bookMore = null;
     if (more) return;   // 展开着的时候，点别处只是收起来
-    if (hit.at === "toggle" || hit.at === "outside" && touchMode) { book.open[side] = +!book.open[side]; bookJump = performance.now(); save(); }
+    if (hit.at === "toggle" || hit.at === "outside" && touchMode) { book.open[side] = +!book.open[side]; itemSound(book.open[side] ? "book/open_flip" : "book/close_put"); bookJump = performance.now(); save(); }
     else if (hit.at === "tab") { if (bookTab !== hit.i) { bookTab = hit.i; bookPage = 0; } }
     else if (hit.at === "only") { book.only[side] = +!book.only[side]; bookPage = 0; save(); }
     else if (hit.at === "next") bookPage++; else if (hit.at === "prev") bookPage--;
@@ -3817,7 +3817,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
     const meal = has(s => likes(m, s.b)), color = has(isDye);
     if (meal && m.hp < 40) { m.hp = Math.min(40, m.hp + ITEMS[(meal === inv ? inv[slot] : meal[0]).b].food * 2); spend(meal); return true; }
-    if (color) { const c = (color === inv ? inv[slot] : color[0]).b - DYE; if (c !== m.collar) { m.collar = c; spend(color); return true; } }
+    if (color) { const c = (color === inv ? inv[slot] : color[0]).b - DYE; if (c !== m.collar) { m.collar = c; itemSound("dye/dye", m.p); spend(color); return true; } }
     if (meal && (m.baby < 0 || !(m.love > 0) && !(m.breedRest > 0))) return feedAnimal(m);
     m.sit = !m.sit; m.foe = null; clearMobPath(m); useHeld = false; startSwing(); save();   // 手里拿着什么都行：坐下、站起来
     return true;
@@ -5305,7 +5305,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   function placeFrom(off) {
     const block = off ? offhand[0].b : inv[slot]?.b;
     const used = () => {
-      if (!isItem(block) || block === SEEDS) {
+      if (!isItem(block) || (block === SEEDS && !itemBank.has("plant/crop"))) {
         const aim = state();
         blockSound(block, "place", aim[9], aim[10], aim[11]);
       }
@@ -5347,7 +5347,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       if (block === SEEDS) {
         if (!sowable()) return;
         const s = state(), cell = [s[9], s[10], s[11]];
-        changeBlock(...cell, CROP); ownEdit(...cell); s[5] = 0;
+        changeBlock(...cell, CROP); itemSound("plant/crop", cell); ownEdit(...cell); s[5] = 0;
         used(); grant("husbandry/plant_seed"); save();
         return;
       }
@@ -5355,7 +5355,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       if (it.armor) {   // 穿上，和身上那件对换；创造模式里手上的留着
         const old = armor[it.slot];
         statOf("u", block);
-        armor[it.slot] = { ...item };
+        armor[it.slot] = { ...item }; equipSound(block);
         if (!creative || old) hand1[at] = old;
         startSwing(off); updateBar(); drawStats(); save();
       }
@@ -5545,7 +5545,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   function till(off) {
     if (!tillable()) return;
     const s = state(), at = [s[6], s[7], s[8]];
-    changeBlock(...at, FARM); ownEdit(...at); s[5] = 0;
+    changeBlock(...at, FARM); itemSound("hoe/till", at); ownEdit(...at); s[5] = 0;
     startSwing(off); wearHand(off); save();
   }
   const sowable = () => { const s = state(), cell = [s[9], s[10], s[11]], there = blockAt(...cell); return s[5] === 1 && inWorld(...cell) && !solidId(there) && !isThin(there) && canStay(CROP, ...cell); };
@@ -6227,7 +6227,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
           ["oData", "遥测数据...", l, at(4), w], ["oCredits", "鸣谢与授权...", r, at(4), w], ["done", "完成", x, gh - 27, 200]] };
     }
     if (screen === "opPacks") return { text: [["选择资源包", 12], [message || (packSize ? `当前：自选材质包（${packSize}x${packSize}）` : "当前：默认材质"), 48]],
-      buttons: [["pack", "载入材质或音效...", x, 68, 200], ...(packSize || mobBank.size || digBank.size ? [["unpack", "恢复默认资源", x, 92, 200]] : []), ["done", "完成", x, gh - 27, 200]] };
+      buttons: [["pack", "载入材质或音效...", x, 68, 200], ...(packSize || mobBank.size || digBank.size || itemBank.size ? [["unpack", "恢复默认资源", x, 92, 200]] : []), ["done", "完成", x, gh - 27, 200]] };
     if (screen === "controls") {
       // 放在正上方；屏幕窄、会压到右上角那排按键时往下挪
       const w = Math.min(98, Math.floor((gw - 16) / 3)), left = Math.floor((gw - w * 3 - 8) / 2), k = guiPx / (devicePixelRatio || 1), row = touchDefaults(), last = row.tInv[1] < viewH() / 2 ? row.tInv : row.tDebug;
@@ -7581,7 +7581,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
             if (rest) list[i] = rest;
             return updateBar();
           }
-          if (list !== armor && where !== undefined && !armor[where]) { armor[where] = s; return updateBar(); }   // 先穿上
+          if (list !== armor && where !== undefined && !armor[where]) { armor[where] = s; equipSound(s.b); return updateBar(); }   // 先穿上
           if (list === store) rest = stow(inv, rest);
           else { rest = stow(store, rest); if (rest && list !== inv) rest = stow(inv, rest); }   // 合成格和副手：先 27 格，再快捷栏
           if (rest) list[i] = rest;
@@ -7597,6 +7597,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
         const n = Math.min(stackMax(s.b) - s.n, carried.n);
         s.n += n; carried.n -= n; if (!carried.n) carried = null;
       } else { list[i] = carried; carried = s; }
+      if (list === armor && list[i] && list[i] !== s) equipSound(list[i].b);
       updateBar();
     }
     invDirty = true;
@@ -9222,7 +9223,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       p += 46 + nameLen + extra + note;
       const key = Object.keys(NEEDED).find(k => name.endsWith("assets/minecraft/textures/" + NEEDED[k]));
       const song = /assets\/minecraft\/sounds\/records\/(\w+)\.ogg$/.exec(name);
-      const voice = mobPattern.test(name) || digPattern.test(name);
+      const voice = mobPattern.test(name) || digPattern.test(name) || itemPattern.test(name);
       if (!key && !song && !voice) continue;
       const head = new DataView(await file.slice(local, local + 30).arrayBuffer());
       const at = local + 30 + head.getUint16(26, true) + head.getUint16(28, true);
@@ -9454,6 +9455,14 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     say("正在读取资源包...");
     try {
       const found = await readZip(file);
+      const clips = {};
+      for (const key of Object.keys(found)) if (itemPattern.test(key)) { clips[key] = found[key]; delete found[key]; }
+      if (Object.keys(clips).length) {
+        useItemPack(clips);
+        let saved = true;
+        try { await withStore(s => s.put(clips, "itemAudio")); } catch { saved = false; }
+        if (!Object.keys(found).length) { say("已载入 " + Object.keys(clips).length + " 个物品音效" + (saved ? "" : "（仅本次）")); return; }
+      }
       const digs = {};
       for (const key of Object.keys(found)) if (digPattern.test(key)) { digs[key] = found[key]; delete found[key]; }
       if (Object.keys(digs).length) {
@@ -9476,6 +9485,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   };
   $("unpack").onclick = async () => {
     await applyPack();
+    useItemPack(builtInItem);
+    try { await withStore(s => s.delete("itemAudio")); } catch {}
     useDigPack(builtInDig);
     try { await withStore(s => s.delete("digAudio")); } catch {}
     useMobPack(builtInMob);
@@ -11149,6 +11160,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       if (creative) { if (![...inv, ...store, ...offhand].some(s => s?.b === full)) addItem(full); }
       else if (--item.n <= 0) list[at] = stackOf(full, 1);
       else if (!addItem(full)) toss(full, 1);
+      itemSound(full === WATER_BUCKET ? "bucket/fill" : "bucket/fill_lava", c);
       return swing();
     }
     const s = state(), c = [s[9], s[10], s[11]], there = blockAt(...c), kind = item.b === WATER_BUCKET ? WATER : LAVA;
@@ -11160,6 +11172,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     s[5] = 0; ownEdit(...c);
     if (dim && kind === WATER) for (let i = 0; i < 8; i++) puff("smoke", c.map(v => v + Math.random()), [0, 0, 0]);   // 下界里水一倒出来就蒸发了
     else changeBlock(...c, kind);
+    itemSound(kind === WATER ? "bucket/empty" : "bucket/empty_lava", c);
     if (!creative) list[at] = stackOf(BUCKET, 1);
     swing();
   }
@@ -11702,6 +11715,29 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const mobPattern = /(?:^|\/)mob\/(pig|sheep|cow|chicken|zombie|zombified_piglin|wolf|skeleton|spider|creeper|ghast|slime)\/(say|hurt|death|step|plop|shear|growl|bark|zpig|zpigangry|zpighurt|zpigdeath|charge|moan|fireball|scream|big|small)\d*\.ogg$/i;
   const builtInMob = {};
   const builtInDig = {};
+  const builtInItem = {};
+  const itemPattern = /(?:^|\/)item\/(armor\/equip_(?:leather|chain|iron|gold|diamond)|book\/(?:open_flip|close_put)|bucket\/(?:empty|fill)(?:_lava)?|bonemeal\/bonemeal|dye\/dye|hoe\/till|plant\/crop)\d*\.ogg$/i;
+  const itemBank = new Map();
+  function useItemPack(files) {
+    itemBank.clear(); decodedMob.clear();
+    for (const [name, file] of Object.entries(files)) {
+      const match = itemPattern.exec(name.toLowerCase());
+      if (!match) continue;
+      if (!itemBank.has(match[1])) itemBank.set(match[1], []);
+      itemBank.get(match[1]).push(file);
+    }
+  }
+  function itemSound(key, cell) {
+    const list = itemBank.get(key);
+    if (!list) return;
+    const s = state();
+    const p = cell ? cell.map(x => x + 0.5) : [s[0], s[1] + eyeHeight(), s[2]];
+    return playSpatialClip(list, p, 16, cell ? 0.56 : 0.4, 1, !cell);
+  }
+  function equipSound(id) {
+    const material = ["leather", "chain", "iron", "gold", "diamond"][ITEMS[id]?.mat];
+    if (material) return itemSound("armor/equip_" + material);
+  }
   const digPattern = /(?:^|\/)dig\/(cloth|coral|grass|gravel|sand|snow|stone|wet_grass|wood)\d*\.ogg$/i;
   const digBank = new Map();
   function useDigPack(files) {
@@ -11741,7 +11777,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
   }
   function enableMobAudio() {
-    if ((!mobBank.size && !digBank.size) || sound?.state === "running") return;
+    if ((!mobBank.size && !digBank.size && !itemBank.size) || sound?.state === "running") return;
     try {
       sound ??= new AudioContext();
       sound.resume().catch(() => {});
@@ -11770,8 +11806,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       k === "ghast" ? 48 : event === "step" ? 12 : 20,
       event === "step" ? 0.19 : event === "idle" ? 0.34 : 0.62, m.baby < 0 ? 1.4 : 1);
   }
-  async function playSpatialClip(list, p, range, volume, rate) {
-    if (!list || !playing || document.hidden || sound?.state !== "running" || mobVoices >= 16) return;
+  async function playSpatialClip(list, p, range, volume, rate, ui = false) {
+    if (!list || (!playing && !(ui && invOpen)) || document.hidden || sound?.state !== "running" || mobVoices >= 16) return;
     const s = state(), dx = p[0]-s[0], dz = p[2]-s[2];
     const distance = Math.hypot(dx, p[1]-s[1]-eyeHeight(), dz);
     if (distance >= range) return;
@@ -11783,7 +11819,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
         decodedMob.set(file, bytes.then(data => ctx.decodeAudioData(data)));
       }
       const buffer = await decodedMob.get(file);
-      if (!playing || document.hidden || ctx.state !== "running" || !decodedMob.has(file)) return;
+      if ((!playing && !(ui && invOpen)) || document.hidden || ctx.state !== "running" || !decodedMob.has(file)) return;
       const src = ctx.createBufferSource(), gain = ctx.createGain(), pan = ctx.createStereoPanner();
       src.buffer = buffer;
       src.playbackRate.value = rate * (0.95 + Math.random() * 0.1);
@@ -11956,6 +11992,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
         if (ok && !blockAt(...p)) changeBlock(...p, rnd(8) ? SHORT_GRASS : rnd(2) ? DANDELION : POPPY);
       }
     } else return false;
+    itemSound("bonemeal/bonemeal", at);
     if (dustShown()) for (let i = 0; i < 15; i++) { const p = at.map(v => v + Math.random()); puffs.push({ kind: "glint", tone: 1, p, prev: [...p], v: [bell() * 0.02, bell() * 0.02, bell() * 0.02], age: 0, life: Math.floor(8 / (Math.random() * 0.8 + 0.2)), size: 0.1 * (Math.random() * 0.5 + 0.5) }); }
     return true;
   }
@@ -12001,11 +12038,11 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     } else if (id === WATER_BUCKET || id === LAVA_BUCKET) {
       used = false;
       if (!empty || !inWorld(...front)) throwOut(id), used = true;
-      else { if (isPlant(there)) shed(there, ...front); if (!dim || id === LAVA_BUCKET) changeBlock(...front, id === WATER_BUCKET ? WATER : LAVA); swapFor(BUCKET); }
-    } else if (id === BUCKET && isSource(there)) { used = false; changeBlock(...front, 0); swapFor(kindOf(there) === WATER ? WATER_BUCKET : LAVA_BUCKET); }
+      else { if (isPlant(there)) shed(there, ...front); if (!dim || id === LAVA_BUCKET) changeBlock(...front, id === WATER_BUCKET ? WATER : LAVA); swapFor(BUCKET); itemSound(id === WATER_BUCKET ? "bucket/empty" : "bucket/empty_lava", front); }
+    } else if (id === BUCKET && isSource(there)) { used = false; changeBlock(...front, 0); swapFor(kindOf(there) === WATER ? WATER_BUCKET : LAVA_BUCKET); itemSound(kindOf(there) === WATER ? "bucket/fill" : "bucket/fill_lava", front); }
     else if (id === BOAT && (kindOf(there) === WATER || !there && kindOf(blockAt(front[0], front[1] - 1, front[2])) === WATER)) carts.push(newBoat([x + 0.5 + d[0] * 1.1875, front[1] + (kindOf(there) === WATER ? 1 : 0), z + 0.5 + d[2] * 1.1875], Math.atan2(d[0], -d[2])));
     else if ([MINECART, CHEST_CART, FURNACE_CART].includes(id) && (isRail(there) || !there && isRail(blockAt(front[0], front[1] - 1, front[2])))) { const p = [front[0] + 0.5, front[1] + 0.0625 - (isRail(there) ? 0 : 1), front[2] + 0.5]; carts.push(id === MINECART ? newCart(p) : newCargo(p, id === CHEST_CART ? "chest" : "furnace")); }
-    else if (slotFor !== undefined && !ghostly() && !armor[slotFor] && overlaps(playerBox(), inFront)) { armor[slotFor] = { ...item, n: 1 }; drawStats(); }
+    else if (slotFor !== undefined && !ghostly() && !armor[slotFor] && overlaps(playerBox(), inFront)) { armor[slotFor] = { ...item, n: 1 }; equipSound(id); drawStats(); }
     else if (id === SADDLE && mobs.some(m => m.kind === "pig" && !m.dying && !m.baby && !m.saddle && overlaps(mobBox(m), inFront))) mobs.find(m => m.kind === "pig" && !m.dying && !m.baby && !m.saddle && overlaps(mobBox(m), inFront)).saddle = true;
     else throwOut(id, item.d);
     if (used && --item.n <= 0) box[i] = null;
@@ -12482,7 +12519,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (!list) return false;
     const color = WOOL[list[at].b - DYE][0];
     if (m.color === color) return false;
-    m.color = color;
+    m.color = color; itemSound("dye/dye", m.p);
     if (!creative && --list[at].n <= 0) list[at] = null;
     startSwing(list === offhand); useHeld = false; updateBar(); save();
     return true;
@@ -15387,6 +15424,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   await applyPack();
   useMobPack(builtInMob);
   useDigPack(builtInDig);
+  useItemPack(builtInItem);
+  try { const clips = await withStore(s => s.get("itemAudio")); if (clips) useItemPack(clips); } catch {}
   try { const digs = await withStore(s => s.get("digAudio")); if (digs) useDigPack(digs); } catch {}
   try { const voices = await withStore(s => s.get("mobAudio")); if (voices) useMobPack(voices); } catch {}
   try { const saved = await withStore(s => s.get("current")); if (saved) await applyPack(saved); } catch {}
