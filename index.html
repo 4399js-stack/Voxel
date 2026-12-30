@@ -4030,7 +4030,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const snips = b => isLeaves(b) || b === COBWEB || isWeed(b);
   const canShear = m => m.kind === "sheep" && !m.sheared && !(m.baby < 0) && !m.dying && !m.gone;
   function shear(m) {
-    m.sheared = true;
+    m.sheared = true; mobSound(m, "shear");
     for (let n = 1 + rnd(3); n > 0; n--) spawnDrop(54 + WOOL.findIndex(([key]) => key === (m.color ?? "white")), [m.p[0], m.p[1] + 1.125, m.p[2]], [(Math.random() - Math.random()) * 0.1, 0.2 + Math.random() * 0.05, (Math.random() - Math.random()) * 0.1], 10);
   }
   function useShears(m) {
@@ -6219,7 +6219,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
           ["oData", "遥测数据...", l, at(4), w], ["oCredits", "鸣谢与授权...", r, at(4), w], ["done", "完成", x, gh - 27, 200]] };
     }
     if (screen === "opPacks") return { text: [["选择资源包", 12], [message || (packSize ? `当前：自选材质包（${packSize}x${packSize}）` : "当前：默认材质"), 48]],
-      buttons: [["pack", "载入材质包...", x, 68, 200], ...(packSize ? [["unpack", "恢复默认材质", x, 92, 200]] : []), ["done", "完成", x, gh - 27, 200]] };
+      buttons: [["pack", "载入材质或生物音效...", x, 68, 200], ...(packSize || mobBank.size ? [["unpack", "恢复默认资源", x, 92, 200]] : []), ["done", "完成", x, gh - 27, 200]] };
     if (screen === "controls") {
       // 放在正上方；屏幕窄、会压到右上角那排按键时往下挪
       const w = Math.min(98, Math.floor((gw - 16) / 3)), left = Math.floor((gw - w * 3 - 8) / 2), k = guiPx / (devicePixelRatio || 1), row = touchDefaults(), last = row.tInv[1] < viewH() / 2 ? row.tInv : row.tDebug;
@@ -9214,16 +9214,18 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       p += 46 + nameLen + extra + note;
       const key = Object.keys(NEEDED).find(k => name.endsWith("assets/minecraft/textures/" + NEEDED[k]));
       const song = /assets\/minecraft\/sounds\/records\/(\w+)\.ogg$/.exec(name);
-      if (!key && !song) continue;
+      const voice = mobPattern.test(name);
+      if (!key && !song && !voice) continue;
       const head = new DataView(await file.slice(local, local + 30).arrayBuffer());
       const at = local + 30 + head.getUint16(26, true) + head.getUint16(28, true);
       let blob = file.slice(at, at + packed);
       if (method === 8) blob = await new Response(blob.stream().pipeThrough(new DecompressionStream("deflate-raw"))).blob();
       else if (method !== 0) throw new Error("zip 使用了不支持的压缩方式");
+      if (voice) { found[name] = blob; continue; }
       if (song) { found["disc:" + song[1]] = new Blob([blob], { type: "audio/ogg" }); continue; }
       found[key] = new Blob([blob], { type: key.endsWith("Meta") ? "application/json" : "image/png" });
     }
-    if (!Object.keys(found).length) throw new Error("压缩包里没有可用的贴图");
+    if (!Object.keys(found).length) throw new Error("压缩包里没有可用的贴图或生物音效");
     return found;
   }
 
@@ -9441,9 +9443,16 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const file = $("packFile").files[0];
     $("packFile").value = "";
     if (!file) return;
-    say("正在读取材质包...");
+    say("正在读取资源包...");
     try {
       const found = await readZip(file);
+      const voices = {};
+      for (const key of Object.keys(found)) if (mobPattern.test(key)) { voices[key] = found[key]; delete found[key]; }
+      if (Object.keys(voices).length) {
+        useMobPack(voices);
+        try { await withStore(s => s.put(voices, "mobAudio")); } catch { say("音效仅本次生效"); return; }
+        if (!Object.keys(found).length) { say("已载入 " + Object.keys(voices).length + " 个生物音效"); return; }
+      }
       await applyPack(found);
       say("材质包已载入。");
       try { await withStore(s => s.put(found, "current")); } catch {}
@@ -9451,7 +9460,9 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   };
   $("unpack").onclick = async () => {
     await applyPack();
-    say("已恢复默认材质。");
+    useMobPack(builtInMob);
+    try { await withStore(s => s.delete("mobAudio")); } catch {}
+    say("已恢复默认资源。");
     try { await withStore(s => s.delete("current")); } catch {}
   };
 
@@ -10466,6 +10477,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     let hit = n;
     if (m.safe > 10) { if (n <= m.lastHit) return false; hit = n - m.lastHit; } else { m.safe = 20; m.hurt = 10; }
     m.lastHit = n; m.hp -= hit; m.idle = 0;
+    mobSound(m, m.hp <= 0 ? "death" : "hurt");
     if (m.kind === "squid" && byPlayer) for (let i = 0; i < 30; i++) puff("smoke", [m.p[0], m.p[1] + 0.4, m.p[2]], [0, 1, 2].map(() => (Math.random() - 0.5) * 0.2));   // 喷墨
     if (byPlayer) m.byPlayer = 100;
     if (byPlayer && vulnerable() && m.kind === "zombified_piglin") rouse(m);
@@ -10939,7 +10951,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (!difficulty) for (const m of mobs) if (typeOf(m).range) m.gone = true;   // 和平难度里怪物直接消失
     for (const m of [...mobs]) {
       if (m.gone) continue;
-      if (awake(m.p)) { mobTick(m); continue; }
+      if (awake(m.p)) { const wasGround = m.ground; mobTick(m); tickMobAudio(m, wasGround); continue; }
       copyTo(m.prev, m.p); m.prevYaw = m.yaw; m.prevHead = m.head; m.prevLimb = m.limb; m.prevPhase = m.phase;   // 走远了，停在原地；怪物直接消失
       if (typeOf(m).range && !m.stay && !spectating && far(m.p, pos()) > 128) m.gone = true;
     }
@@ -11450,7 +11462,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     m.head = m.yaw; m.pitch = 0;
     if (m.chase <= 0) m.charge = 0;
     else if (near && sees) {
-      if (++m.charge === 20) {   // 从嘴前面 4 格吐出来，瞄着玩家身体中间
+      if (m.charge === 9) mobSound(m, "charge");
+      if (++m.charge === 20) { mobSound(m, "fireball");   // 从嘴前面 4 格吐出来，瞄着玩家身体中间
         const p = [m.p[0] + Math.sin(m.yaw) * 4, m.p[1] + 2.5, m.p[2] - Math.cos(m.yaw) * 4], v = unit([s[0] - p[0], s[1] + s[14] / 2 - p[1], s[2] - p[2]]).map(v => v * 0.1);
         fireballs.push({ p, prev: [...p], v, from: m, age: 0 });
         m.charge = -40;
@@ -11666,6 +11679,80 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     ["basedrum", b => [2, 4, 6, 11, 12, 13, 101, 103, OBSIDIAN, DIAMOND_ORE, RED_ORE, LIT_ORE, SPAWNER, NETHERRACK, LAPIS_ORE, SANDSTONE].includes(b) || b >= SLAB && b <= SLAB_FULL || isFurnace(b) || isDispenser(b) || b >= STAIR && b < STAIR + 256 || [12544, 12548, 12550].includes(itemOf(b))]];
   const voiceAt = (x, y, z) => { const b = blockAt(x, y - 1, z); return VOICE_OF.find(([, ok]) => ok(b))?.[0] ?? "harp"; };
   let sound = null, hiss = null;
+  // 生物音效按事件分组，第一次播放时才解码。独立保存，不覆盖材质。
+  const mobBank = new Map(), decodedMob = new Map();
+  const mobPattern = /(?:^|\/)mob\/(pig|sheep|cow|chicken|zombie|zombified_piglin|wolf|skeleton|spider|creeper|ghast|slime)\/(say|hurt|death|step|plop|shear|growl|bark|zpig|zpigangry|zpighurt|zpigdeath|charge|moan|fireball|scream|big|small)\d*\.ogg$/i;
+  const builtInMob = {};
+  function useMobPack(files) {
+    mobBank.clear(); decodedMob.clear();
+    for (const [name, blob] of Object.entries(files)) {
+      const match = mobPattern.exec(name.toLowerCase());
+      if (!match) continue;
+      const key = match[1] + "/" + match[2];
+      if (!mobBank.has(key)) mobBank.set(key, []);
+      mobBank.get(key).push(blob);
+    }
+  }
+  function enableMobAudio() {
+    if (!mobBank.size || sound?.state === "running") return;
+    try {
+      sound ??= new AudioContext();
+      sound.resume().catch(() => {});
+    } catch {}
+  }
+  for (const event of ["pointerdown", "keydown", "touchend"]) window.addEventListener(event, enableMobAudio, true);
+  let mobVoices = 0;
+  async function mobSound(m, event) {
+    if (!playing || document.hidden || sound?.state !== "running" || mobVoices >= (event === "step" ? 5 : 12)) return;
+    const k = m.kind, get = group => mobBank.get(k + "/" + group);
+    let group = event;
+    if (event === "idle") {
+      if (k === "creeper" || k === "slime") return;
+      group = k === "wolf" ? (m.anger > 0 ? "growl" : "bark") : k === "ghast" ? "moan" :
+        k === "zombified_piglin" ? (m.anger > 0 ? "zpigangry" : "zpig") : "say";
+    } 
+    else if (event === "hurt" || event === "death") {
+      if (k === "zombified_piglin") group = "zpig" + event;
+      else if (k === "ghast" && event === "hurt") group = "scream";
+      else if (!get(group)) group = get("hurt") ? "hurt" : "say";
+    }
+    if (k === "slime") group = m.size > 1 ? "big" : "small";
+    const list = get(group) || (k === "zombified_piglin" && group === "step" && mobBank.get("zombie/step"));
+    if (!list) return;
+    const p = m.p, s = state(), dx = p[0]-s[0], dz = p[2]-s[2];
+    const distance = Math.hypot(dx, p[1]+typeOf(m).eye-s[1]-eyeHeight(), dz);
+    const range = k === "ghast" ? 48 : event === "step" ? 12 : 20;
+    if (distance >= range) return;
+    const file = list[rnd(list.length)], ctx = sound;
+    mobVoices++;
+    try {
+      if (!decodedMob.has(file)) {
+        const bytes = typeof file === "string" ? Promise.resolve(Uint8Array.from(atob(file), c => c.charCodeAt(0)).buffer) : file.arrayBuffer();
+        decodedMob.set(file, bytes.then(data => ctx.decodeAudioData(data)));
+      }
+      const buffer = await decodedMob.get(file);
+      if (!playing || document.hidden || ctx.state !== "running" || !mobBank.size) return;
+      const src = ctx.createBufferSource(), gain = ctx.createGain(), pan = ctx.createStereoPanner();
+      src.buffer = buffer;
+      src.playbackRate.value = (m.baby < 0 ? 1.4 : 1) * (0.95 + Math.random() * 0.1);
+      gain.gain.value = (event === "step" ? 0.19 : event === "idle" ? 0.34 : 0.62) * (1-distance/range);
+      pan.pan.value = clamp((dx*Math.cos(yaw)+dz*Math.sin(yaw))/Math.max(1,distance), -1, 1);
+      src.connect(gain).connect(pan).connect(ctx.destination);
+      await new Promise(resolve => { src.onended = resolve; src.start(); });
+    } catch (e) { console.warn("生物音效播放失败", e); }
+    finally { mobVoices--; }
+  }
+  function tickMobAudio(m, wasGround) {
+    if (!mobBank.size || m.dying || m.gone) return;
+    m.callDelay ??= 30 + rnd(160);
+    if (--m.callDelay <= 0) { m.callDelay = 100 + rnd(180); mobSound(m, "idle"); }
+    if (!m.ground || m.ride) return;
+    if (m.kind === "slime") { if (!wasGround) mobSound(m, "land"); return; }
+    const d = Math.hypot(m.p[0]-m.prev[0], m.p[2]-m.prev[2]);
+    if (d > 0.01 && d < 2 && (m.stepTravel = (m.stepTravel || 0) + d) >= 1.25) {
+      m.stepTravel = 0; mobSound(m, "step");
+    }
+  }
   function playTone(kind, note, p) {
     const s = state(), gap = far(p, [s[0], s[1] + eyeHeight(), s[2]]);
     if (gap > 48) return;
@@ -12090,7 +12177,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (!m.ground && m.beat < 1) m.beat = 1;
     m.beat *= 0.9; m.flap += m.beat * 2;
     if (!m.ground && m.v[1] < 0) m.v[1] *= 0.6;
-    if (!m.baby && !m.dying && --m.lay <= 0) { spawnDrop(EGG, [m.p[0], m.p[1] + 0.125, m.p[2]], [Math.random() * 0.2 - 0.1, 0.2, Math.random() * 0.2 - 0.1], 10); m.lay = layTime(); }
+    if (!m.baby && !m.dying && --m.lay <= 0) { mobSound(m, "plop"); spawnDrop(EGG, [m.p[0], m.p[1] + 0.125, m.p[2]], [Math.random() * 0.2 - 0.1, 0.2, Math.random() * 0.2 - 0.1], 10); m.lay = layTime(); }
   }
   // 鸡蛋：八分之一的机会孵出小鸡，其中 1/32 是四只
   function hatch(p) { if (!rnd(8)) for (let i = rnd(32) ? 1 : 4; i > 0; i--) spawnMob("chicken", p, { baby: -24000 }); }
@@ -15246,6 +15333,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   openScreen("title");
   getPackingWorkers();
   await applyPack();
+  useMobPack(builtInMob);
+  try { const voices = await withStore(s => s.get("mobAudio")); if (voices) useMobPack(voices); } catch {}
   try { const saved = await withStore(s => s.get("current")); if (saved) await applyPack(saved); } catch {}
   startSimulation();
   requestAnimationFrame(frame);
