@@ -4017,12 +4017,16 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   function useTrap() {
     const s = state(), at = [s[6], s[7], s[8]], b = blockAt(...at);
     if (s[5] !== 1 || !isTrap(b) || crouch && (inv[slot] || offhand[0])) return false;
+    blockEffect(b & 8 ? "wooden_trapdoor/close" : "wooden_trapdoor/open", ...at);
     setRed(...at, b ^ 8); ownEdit(...at); startSwing(); useHeld = false; save();
     return true;
   }
   function trapPower(b, x, y, z) {   // 有没有信号变了才动，手动开关的不会被马上拨回去
     const on = signalAt(x, y, z) > 0;
-    if (on !== !!(b & 16)) changeBlock(x, y, z, b & ~24 | (on ? 24 : 0));
+    if (on !== !!(b & 16)) {
+      if (on !== !!(b & 8)) blockEffect(on ? "wooden_trapdoor/open" : "wooden_trapdoor/close", x,y,z);
+      changeBlock(x, y, z, b & ~24 | (on ? 24 : 0));
+    }
   }
 
   // ==== 剪刀 ====
@@ -5650,6 +5654,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       }
     }
     if (!found.length) return;
+    blockEffect("sponge/absorb", x,y,z);
     wasm.set_block(x, y, z, WET_SPONGE); edits.put(`${x},${y},${z}`, WET_SPONGE);   // 先变湿，再去掉水，免得自己又被触发
     for (const p of found) if (kindOf(blockAt(...p)) === WATER) changeBlock(...p, 0);
   }
@@ -6227,7 +6232,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
           ["oData", "遥测数据...", l, at(4), w], ["oCredits", "鸣谢与授权...", r, at(4), w], ["done", "完成", x, gh - 27, 200]] };
     }
     if (screen === "opPacks") return { text: [["选择资源包", 12], [message || (packSize ? `当前：自选材质包（${packSize}x${packSize}）` : "当前：默认材质"), 48]],
-      buttons: [["pack", "载入材质或音效...", x, 68, 200], ...(packSize || mobBank.size || digBank.size || itemBank.size ? [["unpack", "恢复默认资源", x, 92, 200]] : []), ["done", "完成", x, gh - 27, 200]] };
+      buttons: [["pack", "载入材质或音效...", x, 68, 200], ...(packSize || mobBank.size || digBank.size || itemBank.size || blockBank.size ? [["unpack", "恢复默认资源", x, 92, 200]] : []), ["done", "完成", x, gh - 27, 200]] };
     if (screen === "controls") {
       // 放在正上方；屏幕窄、会压到右上角那排按键时往下挪
       const w = Math.min(98, Math.floor((gw - 16) / 3)), left = Math.floor((gw - w * 3 - 8) / 2), k = guiPx / (devicePixelRatio || 1), row = touchDefaults(), last = row.tInv[1] < viewH() / 2 ? row.tInv : row.tDebug;
@@ -7122,7 +7127,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     startSwing(); useHeld = false;
     if (cells.some(([x, y, z]) => opaqueId(blockAt(x, y + 1, z)))) return true;   // 上面压着实心方块，打不开
     const keys = cells.map(c => c.join());
-    stat("open_chest"); openInv({ keys, boxes: keys.map(chestIn) });
+    stat("open_chest"); openInv({ keys, boxes: keys.map(chestIn), chestAt: at });
+    blockEffect("chest/open", ...at);
     return true;
   }
   function useTable() {
@@ -7152,6 +7158,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       const was = f.burn > 0, raw = f.in[0], made = SMELT[raw?.b];
       if ((raw?.b ?? 0) !== f.was) { f.was = raw?.b ?? 0; f.cook = 0; }   // 换了原料，从头烧
       if (was) f.burn--;
+      if (f.burn > 0 && blockBank.size && Math.random() < 0.012) blockEffect("furnace/fire_crackle", ...c, 0.27);
       const room = made && (!f.out[0] || f.out[0].b === made[0] && f.out[0].n < stackMax(made[0]));
       if (f.burn > 0 || f.fuel[0] && raw) {
         if (!f.burn && room) {
@@ -7168,6 +7175,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
         } else f.cook = 0;
       } else if (!f.burn && f.cook > 0) f.cook = Math.max(0, f.cook - 2);
       f.seen = f.out[0]?.n ?? 0;
+      if (!was && f.burn > 0) blockEffect("furnace/fire_crackle", ...c, 0.27);
       if (was !== f.burn > 0) changeBlock(...c, FURNACE + (b - FURNACE & 3) + (f.burn > 0 ? 4 : 0));
       if (opened?.furnace === f) invDirty = true;
     }
@@ -7358,6 +7366,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   // 收回物品栏，放不下的扔出去
   function takeBack(s) { while (s.n && addItem(s.b, s.d)) s.n--; if (s.n) toss(s.b, s.n, s.d); }
   function closeInv() {
+    if (opened?.chestAt) blockEffect("chest/close", ...opened.chestAt);
     if (own) {   // 合成格里和手上的东西都收回来
       for (const s of [...grid, carried]) if (s) takeBack(s);
       grid = Array(4).fill(null); carried = null;
@@ -9223,7 +9232,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       p += 46 + nameLen + extra + note;
       const key = Object.keys(NEEDED).find(k => name.endsWith("assets/minecraft/textures/" + NEEDED[k]));
       const song = /assets\/minecraft\/sounds\/records\/(\w+)\.ogg$/.exec(name);
-      const voice = mobPattern.test(name) || digPattern.test(name) || itemPattern.test(name);
+      const voice = mobPattern.test(name) || digPattern.test(name) || itemPattern.test(name) || blockPattern.test(name);
       if (!key && !song && !voice) continue;
       const head = new DataView(await file.slice(local, local + 30).arrayBuffer());
       const at = local + 30 + head.getUint16(26, true) + head.getUint16(28, true);
@@ -9455,29 +9464,19 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     say("正在读取资源包...");
     try {
       const found = await readZip(file);
-      const clips = {};
-      for (const key of Object.keys(found)) if (itemPattern.test(key)) { clips[key] = found[key]; delete found[key]; }
-      if (Object.keys(clips).length) {
-        useItemPack(clips);
-        let saved = true;
-        try { await withStore(s => s.put(clips, "itemAudio")); } catch { saved = false; }
-        if (!Object.keys(found).length) { say("已载入 " + Object.keys(clips).length + " 个物品音效" + (saved ? "" : "（仅本次）")); return; }
+      let count = 0, saved = true;
+      for (const [pattern, install, id] of [
+        [blockPattern, useBlockPack, "blockAudio"], [itemPattern, useItemPack, "itemAudio"],
+        [digPattern, useDigPack, "digAudio"], [mobPattern, useMobPack, "mobAudio"]
+      ]) {
+        const clips = {};
+        for (const key of Object.keys(found)) if (pattern.test(key)) { clips[key] = found[key]; delete found[key]; }
+        const n = Object.keys(clips).length;
+        if (!n) continue;
+        count += n; install(clips);
+        try { await withStore(s => s.put(clips, id)); } catch { saved = false; }
       }
-      const digs = {};
-      for (const key of Object.keys(found)) if (digPattern.test(key)) { digs[key] = found[key]; delete found[key]; }
-      if (Object.keys(digs).length) {
-        useDigPack(digs);
-        let saved = true;
-        try { await withStore(s => s.put(digs, "digAudio")); } catch { saved = false; }
-        if (!Object.keys(found).length) { say("已载入 " + Object.keys(digs).length + " 个方块音效" + (saved ? "" : "（仅本次）")); return; }
-      }
-      const voices = {};
-      for (const key of Object.keys(found)) if (mobPattern.test(key)) { voices[key] = found[key]; delete found[key]; }
-      if (Object.keys(voices).length) {
-        useMobPack(voices);
-        try { await withStore(s => s.put(voices, "mobAudio")); } catch { say("音效仅本次生效"); return; }
-        if (!Object.keys(found).length) { say("已载入 " + Object.keys(voices).length + " 个生物音效"); return; }
-      }
+      if (!Object.keys(found).length) { say("已载入 " + count + " 个音效" + (saved ? "" : "（部分仅本次生效）")); return; }
       await applyPack(found);
       say("材质包已载入。");
       try { await withStore(s => s.put(found, "current")); } catch {}
@@ -9485,6 +9484,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   };
   $("unpack").onclick = async () => {
     await applyPack();
+    useBlockPack(builtInBlock);
+    try { await withStore(s => s.delete("blockAudio")); } catch {}
     useItemPack(builtInItem);
     try { await withStore(s => s.delete("itemAudio")); } catch {}
     useDigPack(builtInDig);
@@ -11020,6 +11021,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   // 两半先都换好，再通知周围，免得只剩半扇时自己掉下来
   function setDoor(x, y, z, low, top) {
+    const old = blockAt(x,y,z);
+    if (isDoor(old) && ((doorNo(old) ^ doorNo(low)) & 4)) {
+      blockEffect((isOakDoor(low) ? "wooden_door/" : "iron_door/") + (doorNo(low) & 4 ? "open" : "close"), x,y,z);
+    }
     [low, top].forEach((b, i) => { wasm.set_block(x, y + i, z, b); edits.put(`${x},${y + i},${z}`, b); });
     notify(x, y, z); notify(x, y + 1, z);
   }
@@ -11716,6 +11721,35 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const builtInMob = {};
   const builtInDig = {};
   const builtInItem = {};
+  const builtInBlock = {};
+  const blockPattern = /(?:^|\/)block\/((?:chest|wooden_door|iron_door|wooden_trapdoor)\/(?:open|close)|furnace\/fire_crackle|sponge\/absorb|(?:sponge(?:\/wet_sponge)?|soul_sand|netherrack|cobweb|spawner)\/(?:step|break))\d*\.ogg$/i;
+  const blockBank = new Map();
+  function useBlockPack(files) {
+    blockBank.clear(); decodedMob.clear();
+    for (const [name, file] of Object.entries(files)) {
+      const match = blockPattern.exec(name.toLowerCase());
+      if (!match) continue;
+      if (!blockBank.has(match[1])) blockBank.set(match[1], []);
+      blockBank.get(match[1]).push(file);
+    }
+  }
+  function blockEffect(key, x, y, z, volume = 0.53) {
+    const list = blockBank.get(key);
+    if (!list) return;
+    return playSpatialClip(list, [x+0.5,y+0.5,z+0.5], 16, volume, 1, key.startsWith("chest/"));
+  }
+  function surfaceKey(block) {
+    const key = BLOCKS[block]?.key;
+    return key === "wet_sponge" ? "sponge/wet_sponge" : key;
+  }
+  let walkedForSound = 0;
+  function surfaceStep(s, moved) {
+    if (!blockBank.size || !s[4] || flying || ride || crouch || spectating || moved > 1) { walkedForSound = 0; return; }
+    if ((walkedForSound += moved) < 1.65) return;
+    walkedForSound = 0;
+    const x = Math.floor(s[0]), y = Math.floor(s[1]-0.15), z = Math.floor(s[2]);
+    blockEffect(surfaceKey(blockAt(x,y,z)) + "/step", x,y,z,0.24);
+  }
   const itemPattern = /(?:^|\/)item\/(armor\/equip_(?:leather|chain|iron|gold|diamond)|book\/(?:open_flip|close_put)|bucket\/(?:empty|fill)(?:_lava)?|bonemeal\/bonemeal|dye\/dye|hoe\/till|plant\/crop)\d*\.ogg$/i;
   const itemBank = new Map();
   function useItemPack(files) {
@@ -11761,8 +11795,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     return "stone";
   }
   function blockSound(block, event, x, y, z) {
-    if (!digBank.size) return;
-    const list = digBank.get(blockMaterial(BLOCKS[block]?.key || ""));
+    const special = surfaceKey(block) + (event === "hit" ? "/step" : "/break");
+    const list = blockBank.get(special) || digBank.get(blockMaterial(BLOCKS[block]?.key || ""));
     const hit = event === "hit", place = event === "place";
     return playSpatialClip(list, [x+0.5,y+0.5,z+0.5], 16, hit ? 0.18 : place ? 0.48 : 0.72, hit ? 0.78 : place ? 1.15 : 1);
   }
@@ -11777,7 +11811,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
   }
   function enableMobAudio() {
-    if ((!mobBank.size && !digBank.size && !itemBank.size) || sound?.state === "running") return;
+    if ((!mobBank.size && !digBank.size && !itemBank.size && !blockBank.size) || sound?.state === "running") return;
     try {
       sound ??= new AudioContext();
       sound.resume().catch(() => {});
@@ -14452,6 +14486,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     dustTick();
     const s = state(), moved = Math.hypot(s[0] - prevPos[0], s[2] - prevPos[2]);
     prevBob = bob; prevDist = bobDist;
+    surfaceStep(s, moved);
     bobDist += moved * 0.6;
     bob += ((s[4] ? Math.min(0.1, Math.hypot(s[12], s[13])) : 0) - bob) * 0.4;
     handTick(); needleTick(); dialTick();
@@ -15425,6 +15460,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   useMobPack(builtInMob);
   useDigPack(builtInDig);
   useItemPack(builtInItem);
+  useBlockPack(builtInBlock);
+  try { const pack = await withStore(s => s.get("blockAudio")); if (pack) useBlockPack(pack); } catch {}
   try { const clips = await withStore(s => s.get("itemAudio")); if (clips) useItemPack(clips); } catch {}
   try { const digs = await withStore(s => s.get("digAudio")); if (digs) useDigPack(digs); } catch {}
   try { const voices = await withStore(s => s.get("mobAudio")); if (voices) useMobPack(voices); } catch {}
