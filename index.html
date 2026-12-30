@@ -9999,16 +9999,31 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
 
   // ==== 经验球 ====
   const ORB_SIZES = [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3, 1];
+  // 经验球合并（原版 ExperienceOrb）：数值相同、编号对 40 同余、挨得近的合成一个，count 记着叠了几个。
+  // 捡的时候每 2 刻收一份，叠起来的也一样
+  let orbId = 0, xpWait = 0;
+  const orbLike = (o, id, n) => !o.gone && o.n === n && (o.id - id) % 40 === 0;
+  function joinOrb(p, n) {
+    const id = rnd(40);
+    for (const o of orbs) if (orbLike(o, id, n) && Math.abs(o.p[0] - p[0]) < 0.75 && Math.abs(o.p[2] - p[2]) < 0.75 && o.p[1] < p[1] + 0.5 && o.p[1] + 0.5 > p[1] - 0.5) { o.count++; o.age = 0; return true; }
+    return false;
+  }
+  function mergeOrb(a) {
+    for (const o of orbs) if (o !== a && orbLike(o, a.id, a.n) && Math.abs(o.p[0] - a.p[0]) < 1 && Math.abs(o.p[1] - a.p[1]) < 1 && Math.abs(o.p[2] - a.p[2]) < 1) { a.count += o.count; a.age = Math.min(a.age, o.age); o.gone = true; }
+  }
   function dropXp(p, n) {
     while (n > 0) {
       const size = ORB_SIZES.find(v => v <= n);
       n -= size;
-      orbs.push({ n: size, p: [...p], prev: [...p], v: [(Math.random() - 0.5) * 0.4, Math.random() * 0.4, (Math.random() - 0.5) * 0.4], age: 0 });
+      if (joinOrb(p, size)) continue;
+      orbs.push({ id: orbId++, count: 1, ticks: 0, n: size, p: [...p], prev: [...p], v: [(Math.random() - 0.5) * 0.4, Math.random() * 0.4, (Math.random() - 0.5) * 0.4], age: 0 });
     }
   }
   function orbStart(o, i) {
     copyTo(o.prev, o.p);
     if (!awake(o.p)) return false;
+    if (o.gone) return false;
+    if (++o.ticks % 20 === 1) mergeOrb(o);
     o.age++;
     const { p, v } = o;
     if (o.age > 6000 || p[1] < VOID) { o.gone = true; return false; }
@@ -10024,9 +10039,9 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const k = (ground ? slipAt(...p) * 0.98 : 0.98) * mudAt(...p);
     v[0] *= k; v[2] *= k; v[1] *= 0.98;
     const s = state();
-    if (!ghostly() && o.age > 10 && lifeTicks % 2 === 0 && Math.abs(p[0] - s[0]) < 1.05 && Math.abs(p[2] - s[2]) < 1.05 && p[1] < s[1] + s[14] + 0.5 && p[1] + 0.5 > s[1] - 0.5) { gainXp(o.n); o.gone = true; }
+    if (!o.gone && !ghostly() && o.age > 10 && !xpWait && Math.abs(p[0] - s[0]) < 1.05 && Math.abs(p[2] - s[2]) < 1.05 && p[1] < s[1] + s[14] + 0.5 && p[1] + 0.5 > s[1] - 0.5) { xpWait = 2; gainXp(o.n); if (--o.count <= 0) o.gone = true; }
   }
-  const orbTick = () => { if (orbs.length) moveAll(orbs, orbStart, orbMoved); };
+  const orbTick = () => { if (xpWait) xpWait--; if (orbs.length) moveAll(orbs, orbStart, orbMoved); };
 
   // ==== TNT ====
   let primed = [];   // 点着的 TNT，p 是底面中心
@@ -12875,7 +12890,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const lifeData = () => ({ time: dayTime, me: { hp: me.dead ? 0 : me.hp, food: me.food, sat: me.sat, tired: me.tired, timer: me.timer, air: me.air, fire: me.fire, level: me.level, xp: me.xp, score: me.score, regen: me.regen, absorb: me.absorb, absorbing: me.absorbing },
     carts: carts.map(c => ({ p: c.p, v: c.v, yaw: c.yaw, flip: c.flip, ...(c.boat ? { boat: true, seats: c.seats.map(r => r === "me" ? r : mobs.filter(m => !m.dying).indexOf(r)) } : null), ...(c.cargo ? { cargo: c.cargo, box: c.box, fuel: c.fuel, push: c.push } : null), rider: c.rider === "me" ? "me" : c.rider ? mobs.filter(m => !m.dying).indexOf(c.rider) : null })),
     mobs: mobs.filter(m => !m.dying).map(m => ({ kind: m.kind, p: m.p, v: m.v, yaw: m.yaw, hp: m.hp, fire: m.fire, idle: m.idle, color: m.color, size: m.size, baby: m.baby, love: m.love, breedRest: m.breedRest, lay: m.lay, anger: m.anger, lit: m.lit, saddle: m.saddle, charged: m.charged, gear: m.gear, hold: m.hold, kept: m.kept, loot: m.loot || undefined, breaker: m.breaker || undefined, call: m.call, stay: m.stay, rider: m.rider === "me" ? "me" : m.rider ? mobs.filter(o => !o.dying).indexOf(m.rider) : undefined })), arrows: arrows.filter(a => a.stuck).map(a => ({ p: a.p, dir: a.dir, cell: a.cell, age: a.age, pick: a.pick })),
-    orbs: orbs.map(o => ({ n: o.n, p: o.p, age: o.age })), signs: [...signs], jukes: [...jukes], arts: arts.map(a => ({ v: a.v, c: a.c, f: a.f })), chests: [...chests], dispensers: [...dispensers], furnaces: [...furnaces].map(([key, f]) => [key, { ...f, in: f.in[0], fuel: f.fuel[0], out: f.out[0] }]), primed: primed.map(o => ({ p: o.p, v: o.v, fuse: o.fuse })) });
+    orbs: orbs.map(o => ({ n: o.n, count: o.count, p: o.p, age: o.age })), signs: [...signs], jukes: [...jukes], arts: arts.map(a => ({ v: a.v, c: a.c, f: a.f })), chests: [...chests], dispensers: [...dispensers], furnaces: [...furnaces].map(([key, f]) => [key, { ...f, in: f.in[0], fuel: f.fuel[0], out: f.out[0] }]), primed: primed.map(o => ({ p: o.p, v: o.v, fuse: o.fuse })) });
   function loadLife(d) {
     const number = (v, or) => Number.isFinite(v) ? v : or;
     setTime(d?.seed !== undefined && d.time === undefined && d.pos ? OLD_TIME : number(d?.time, 0));
@@ -12883,7 +12898,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (d?.me) for (const k in d.me) if (k in me) me[k] = number(d.me[k], me[k]);
     me.hp = Math.min(20, me.hp); me.shown = me.before = Math.ceil(me.hp);
     mobs = []; arrows = (d?.arrows ?? []).map(a => ({ ...a, prev: [...a.p], v: [0, 0, 0], base: 2, stuck: true })); puffs = []; booms = [];
-    orbs = (d?.orbs ?? []).map(o => ({ ...o, prev: [...o.p], v: [0, 0, 0] }));
+    orbs = (d?.orbs ?? []).map(o => ({ count: 1, ...o, id: orbId++, ticks: 0, prev: [...o.p], v: [0, 0, 0] }));
     primed = (d?.primed ?? []).map(o => ({ ...o, prev: [...o.p] }));
     chests.clear(); lids.clear(); opened = null;
     for (const [key, list] of d?.chests ?? []) if (isChest(edits.get(key))) chests.set(key, Array.from({ length: 27 }, (_, i) => { const s = list[i]; return s && BLOCKS[s.b] ? { ...s } : null; }));
