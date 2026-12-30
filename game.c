@@ -17,7 +17,7 @@ enum { MINY = -64, TALL = 384, SEC = 16, NY = TALL / SEC, CHUNK = 256 * TALL, SL
 // 142-149 耕地（加上湿度 0-7）：高 15/16，挡光的方式和下半格台阶一样，露天的光穿过时减 1；150-157 小麦（加上生长阶段 0-7）；158-161 熔炉（朝北南西东），162-165 烧着的熔炉，发出 13 级光；
 // 117 红石矿石、118 亮着的红石矿石（发出 9 级光）、119 刷怪笼（有碰撞，透光但每格减 1）；
 // 200-214 是状态很多的方块：编号只说是哪一种，状态（0-255）存在另一页里。对外的编号是 512 + (种类 - 200) * 256 + 状态：
-//   200 圆石楼梯、201 橡木楼梯（朝向 + 倒着 4 + 形状 * 8：直、内左、内右、外左、外右）；202 铁门（和橡木门一样，0-15 下半、16-23 上半）；
+//   200 圆石楼梯、201 橡木楼梯（朝向 + 倒着 4 + 形状 * 8：直、内左、内右、外左、外右）；202 铁门（和橡木门一样，0-15 下半、16-23 上半），32-63 橡木活板门（朝向 + 靠上半格 4 + 开着 8 + 通着电 16）；
 //   203 拉杆、204 石头按钮（0-3 墙上，4-7 地上，8-11 顶上，都加朝向；拉下、按下加 16）；205 石头压力板、206 橡木压力板（1 = 压下）；
 //   207 亮着、208 灭了的红石火把（0 立着，1-4 墙上；亮着发出 7 级光）；209-214 红石粉（信号 0-15 + 16 * 四边连法，北南西东各 0 不连、1 连、2 往上爬，逢三进一）
 //   215 雪（层数 - 1）、216 仙人掌、217 甘蔗（长了几次，0-15）、218 橡木栅栏（北 1 + 南 2 + 西 4 + 东 8 连着）：碰撞高 1.5 格
@@ -28,10 +28,10 @@ enum { MINY = -64, TALL = 384, SEC = 16, NY = TALL / SEC, CHUNK = 256 * TALL, SL
 //   247 圆石、橡木、砂岩、石头台阶（材料 * 2 + 上半格 1），248-251 它们叠成的整格（和对应的整块一样画）、252 红石中继器（朝向 + 延迟 * 4 + 亮着 16 + 锁住 32，高 2/16），253 床（朝向 + 床头 4 + 有人睡 8 + 颜色 * 16，高 9/16，外侧两条腿）
 //   254 几样没有碰撞的零碎：0 白桦树苗、1 云杉树苗、2 蜘蛛网、16-29 动力铁轨、32-45 探测铁轨（走向 0-5 + 通着电 8）
 // 78 下界岩、79 灵魂沙（看着是整块，碰撞高 14/16）
-// 121 冰（有碰撞、半透明，光穿过时减 1，网格在 JS 里画）、122 雪块、123 黏土；124 只在网格里用：上面盖着雪的草方块
+// 121 冰（有碰撞、半透明，光穿过时减 1，网格在 JS 里画）、122 雪块、123 黏土；124 枯萎的灌木（画网格时另外用来表示上面盖着雪的草方块）、125 矮草丛：和花一样没有碰撞、不挡光
 // 80-95 立着的告示牌、96-99 墙上的告示牌（朝北南西东）：没有碰撞、不挡光，流体进不来
 enum { GRASS = 1, BEDROCK = 6, SAPLING = 8, LEAVES = 15, WATER = 16, LAVA = 32, FLUID_END = 48, PLACED_LEAVES = 50, GLASS = 51,
-       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, LADDER = 126, FIRE = 120, DOOR = 166, DOOR_UP = 182, RAIL = 190, RAIL_END = 200, DIAMOND_ORE = 109, CHEST = 130, CHEST_END = 142, FARM = 142, CROP = 150, CROP_END = 158, RED_ORE = 117, LIT_ORE = 118, CAGE = 119, ICE = 121, SNOW_BLOCK = 122, CLAY = 123, SNOWY = 124, WIDE = 200, WIDE_END = 255, MISC = 254, BED = 253, SLABS = 247, DSLAB = 248, REPEATER = 252, LAPIS_ORE = 227, SANDSTONE = 228, SAND = 9, BIRCH_LEAVES = 242, SPRUCE_LEAVES = 244, CAKE = 246, PORTAL = 225, NETHERRACK = 78, GRAVEL = 10, CUBES = 219, GLOWSTONE = 219, PUMPKIN = 220, JACK = 221, SOUL_SAND = 79, WIRE_END = 215, SNOW = 215, CACTUS = 216, CANE = 217, FENCE = 218, STAIR = 200, STAIR_END = 202, IRON_DOOR = 202, LEVER = 203, BUTTON = 204, PLATE = 205, RED_TORCH = 207, WIRE = 209, LIT_FURNACE = 162, FURNACE_END = 166 };
+       DANDELION = 70, POPPY = 71, RED_MUSHROOM = 72, BROWN_MUSHROOM = 73, SIGN = 80, WALL_SIGN = 96, SIGN_END = 100, SLAB = 105, SLAB_TOP = 106, SLAB_FULL = 107, TORCH = 110, TORCH_END = 115, LADDER = 126, FIRE = 120, DOOR = 166, DOOR_UP = 182, RAIL = 190, RAIL_END = 200, DIAMOND_ORE = 109, CHEST = 130, CHEST_END = 142, FARM = 142, CROP = 150, CROP_END = 158, RED_ORE = 117, LIT_ORE = 118, CAGE = 119, ICE = 121, SNOW_BLOCK = 122, CLAY = 123, SNOWY = 124, DEAD_BUSH = 124, SHORT_GRASS = 125, WIDE = 200, WIDE_END = 255, MISC = 254, BED = 253, SLABS = 247, DSLAB = 248, REPEATER = 252, LAPIS_ORE = 227, SANDSTONE = 228, SAND = 9, BIRCH_LEAVES = 242, SPRUCE_LEAVES = 244, CAKE = 246, PORTAL = 225, NETHERRACK = 78, GRAVEL = 10, CUBES = 219, GLOWSTONE = 219, PUMPKIN = 220, JACK = 221, SOUL_SAND = 79, WIRE_END = 215, SNOW = 215, CACTUS = 216, CANE = 217, FENCE = 218, STAIR = 200, STAIR_END = 202, IRON_DOOR = 202, LEVER = 203, BUTTON = 204, PLATE = 205, RED_TORCH = 207, WIRE = 209, LIT_FURNACE = 162, FURNACE_END = 166 };
 enum { CLEAN = 0, DIRTY_LIGHT = 1, DIRTY_BLOCK = 2 };   // 段状态：只有光照变了 / 方块变了（要在当帧重建）
 enum { QUEUE = 1 << 18, TOUCHED = 1 << 18, HASH = 1 << 19 };
 
@@ -62,7 +62,7 @@ static inline int hot(int b) { return b >= LAVA && b < FLUID_END; }
 static inline int leafy(int b) { return b == LEAVES || b == PLACED_LEAVES || (b >= BIRCH_LEAVES && b < CAKE); }
 static inline int crop(int b) { return b >= CROP && b < CROP_END; }
 static inline int farm(int b) { return b >= FARM && b < CROP; }
-static inline int plant(int b) { return b == SAPLING || (b >= DANDELION && b <= BROWN_MUSHROOM) || crop(b); }
+static inline int plant(int b) { return b == SAPLING || b == DEAD_BUSH || b == SHORT_GRASS || (b >= DANDELION && b <= BROWN_MUSHROOM) || crop(b); }
 static inline int sign(int b) { return b >= SIGN && b < SIGN_END; }
 static inline int torch(int b) { return b >= TORCH && b < TORCH_END; }
 static inline int rail(int b) { return b >= RAIL && b < RAIL_END; }
@@ -1056,9 +1056,9 @@ void EXPORT(take)(int n, int a, int c, int low, int high) {
 static u8 kinds[256], forms[256][6];   // 见“碰撞”
 // 200-214 号方块由几个长方体拼成，各种状态的都先列好
 struct Form { u8 n, box[9][6]; };
-static struct Form bedForm[8], slabForm[2], repeaterForm, stairForm[256], doorForm[24], leverForm[256], buttonForm[256], plateForm, wireForm[81], snowForm[8], snowBody[8], cactusForm, cactusBody, caneForm, wholeForm, portalForm[2], cakeForm[7], fenceForm[16], fenceBody[16], miscForm[4];   // Body：碰撞用的，比看到的矮一点
+static struct Form bedForm[8], slabForm[2], repeaterForm, stairForm[256], doorForm[24], leverForm[256], buttonForm[256], plateForm, wireForm[81], snowForm[8], snowBody[8], cactusForm, cactusBody, caneForm, wholeForm, portalForm[2], cakeForm[7], fenceForm[16], fenceBody[16], miscForm[4], trapForm[32];   // Body：碰撞用的，比看到的矮一点
 static const struct Form *formOf(int b, int e) {
-  return b == MISC ? &miscForm[e < 2 ? 0 : e == 2 ? 1 : (e & 7) > 1 ? 3 : 2] : b == BED ? &bedForm[e & 7] : b == SLABS ? &slabForm[e & 1] : b == REPEATER ? &repeaterForm : b == CAKE ? &cakeForm[e % 7] : b == SNOW ? &snowBody[e & 7] : b == CACTUS ? &cactusBody : b == CANE ? &caneForm : b == FENCE ? &fenceBody[e & 15] : stair(b) ? &stairForm[e] : b == IRON_DOOR ? &doorForm[e < 24 ? e : 0] : b == LEVER ? &leverForm[e] : b == BUTTON ? &buttonForm[e] : b < RED_TORCH ? &plateForm : b >= WIRE ? &wireForm[(((b - WIRE) << 8 | e) >> 4) % 81] : 0;
+  return b == MISC ? &miscForm[e < 2 ? 0 : e == 2 ? 1 : (e & 7) > 1 ? 3 : 2] : b == BED ? &bedForm[e & 7] : b == SLABS ? &slabForm[e & 1] : b == REPEATER ? &repeaterForm : b == CAKE ? &cakeForm[e % 7] : b == SNOW ? &snowBody[e & 7] : b == CACTUS ? &cactusBody : b == CANE ? &caneForm : b == FENCE ? &fenceBody[e & 15] : stair(b) ? &stairForm[e] : b == IRON_DOOR ? e & 32 ? &trapForm[e & 31] : &doorForm[e < 24 ? e : 0] : b == LEVER ? &leverForm[e] : b == BUTTON ? &buttonForm[e] : b < RED_TORCH ? &plateForm : b >= WIRE ? &wireForm[(((b - WIRE) << 8 | e) >> 4) % 81] : 0;
 }
 static const struct Form *lookForm(int b, int e) { return b == SLABS || b == REPEATER || b == BED || b == MISC ? formOf(b, e) : b == CAKE ? &cakeForm[e % 7] : b == PORTAL ? &portalForm[e & 1] : b >= CUBES ? &wholeForm : b == SNOW ? &snowForm[e & 7] : b == CACTUS ? &cactusForm : b == FENCE ? &fenceForm[e & 15] : formOf(b, e); }   // 选中框
 static inline int solidAt(int x, int y, int z);
@@ -1090,12 +1090,19 @@ int EXPORT(plant_shift)(int x, int z) {
   l = (long long)((unsigned long long)l * (unsigned long long)l * 42317861ull + (unsigned long long)l * 11ull) >> 16;
   return (int)(l & 15) | (int)(l >> 8 & 15) << 4;
 }
+// 矮草丛还会随机往下沉 0 到 1/5 格：返回 0-15
+int EXPORT(plant_sink)(int x, int z) {
+  long long l = (long long)(int)((u32)x * 3129871u) ^ (long long)z * 116129781ll;
+  l = (long long)((unsigned long long)l * (unsigned long long)l * 42317861ull + (unsigned long long)l * 11ull) >> 16;
+  return (int)(l >> 4 & 15);
+}
 // 选取框（像素）：小麦每长一个阶段高 2，耕地高 15，树苗 12x12x12，花 6x10x6，蘑菇 6x6x6，立着的告示牌 8x16x8，墙上的告示牌 16x8x2。射线打中时返回 1，并给出打中的是哪一面
 static int hitThin(int b, const double *o, const double *d, const int *c, double reach, int *normal) {
   if (b == RED_TORCH || b == RED_TORCH + 1) b = TORCH + extAt(c[0], c[1], c[2]) % 5;
   else if (wide(b)) return hitForm(lookForm(b, extAt(c[0], c[1], c[2])), o, d, c, reach, normal);
   int s = b == DANDELION || b == POPPY ? plant_shift(c[0], c[2]) : -1;
-  double half = b == SAPLING ? 0.375 : 0.1875, tall = b == SAPLING ? 0.75 : s >= 0 ? 0.625 : 0.375;
+  int bush = b == DEAD_BUSH || b == SHORT_GRASS;
+  double half = b == SAPLING || bush ? 0.375 : 0.1875, tall = b == SAPLING ? 0.75 : bush ? 0.8125 : s >= 0 ? 0.625 : 0.375;
   double mid[3] = { s < 0 ? 0.5 : 0.25 + (double)(s & 15) / 30.0, 0, s < 0 ? 0.5 : 0.25 + (double)(s >> 4) / 30.0 };
   double box0[3], box1[3];
   for (int a = 0; a < 3; a++) {
@@ -1220,6 +1227,10 @@ static void wideShapes(void) {
   for (int n = 0; n < 24; n++) {
     int d = n >= 16 ? n & 3 : !(n & 4) ? n & 3 : n & 8 ? RIGHT[n & 3] ^ 1 : RIGHT[n & 3];
     add(&doorForm[n], d == 2 ? 13 : 0, 0, d == 0 ? 13 : 0, d == 3 ? 3 : 16, 16, d == 1 ? 3 : 16);
+  }
+  for (int e = 0; e < 32; e++) {   // 活板门：关着是贴着上面或下面的一片，开着时竖起来贴着后面那条边
+    int d = e & 3, y = e & 4 ? 13 : 0;
+    if (e & 8) add(&trapForm[e], d == 2 ? 13 : 0, 0, d == 0 ? 13 : 0, d == 3 ? 3 : 16, 16, d == 1 ? 3 : 16); else add(&trapForm[e], 0, y, 0, 16, y + 3, 16);
   }
   for (int e = 0; e < 256; e++) {
     int d = e & 3, k = (e >> 2 & 3) % 3, far = !(d & 1), t = e & 16 ? 1 : 2;   // far：贴着坐标大的那一侧
