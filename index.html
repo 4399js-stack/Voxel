@@ -3236,9 +3236,16 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (!font || !gui || !guiPx) return;
     for (let i = 0; i < 5; i++) {
       const t = toasts[i];
-      if (t && !t.out && now - (t.since ?? t.start + slide) >= rest) t.out = Math.max(now, t.start + slide);
+      if (t && !t.out && now - (t.since ?? t.start + slide) >= rest) {
+        t.out = Math.max(now, t.start + slide);
+        uiClip("toast/out");
+      }
       if (t?.out && now - t.out >= slide) toasts[i] = null;
-      if (!toasts[i] && toastWait.length) toasts[i] = { ...toastWait.shift(), start: now };
+      if (!toasts[i] && toastWait.length) {
+        const next = toastWait.shift();
+        toasts[i] = { ...next, start: now };
+        uiClip(next.feat?.frame === "challenge" ? "toast/challenge_complete" : "toast/in");
+      }
     }
     const shown = toasts.map(t => { if (!t) return null; const f = clamp((now - (t.out ?? t.start)) / slide, 0, 1), wide = t.out ? 1 - f * f : f * f; return { t, wide, x: Math.round(160 * (1 - wide) * guiPx) / guiPx, page: t.recipes ? Math.floor((now - t.start) / Math.max(1, rest / t.recipes.length)) % t.recipes.length : now - t.start < 1500 ? 0 : 1, glow: t.feat ? Math.round(clamp(Math.abs(now - t.start - 1500) / 300, 0, 1) * 16) : 0 }; });
     const key = shown.some(Boolean) ? JSON.stringify([shown.map(o => o && [o.x, o.page, o.glow, o.t.start]), guiPx, guiPos.w, font.id]) : "";
@@ -4072,7 +4079,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   // 拿着空地图右键：画出一张以这一带为范围的
   function openMap(off, used) {
     const s = state(), made = stackOf(FILLED_MAP, 1, newMap(s[0], s[2], 0));
-    used();
+    used(); uiClip("cartography_table/drawmap");
     if (off ? !offhand[0] : !inv[slot]) { if (off) offhand[0] = made; else inv[slot] = made; } else if (!addItem(made.b, made.d)) toss(made.b, 1, made.d);
     updateBar(); save();
   }
@@ -6232,7 +6239,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
           ["oData", "遥测数据...", l, at(4), w], ["oCredits", "鸣谢与授权...", r, at(4), w], ["done", "完成", x, gh - 27, 200]] };
     }
     if (screen === "opPacks") return { text: [["选择资源包", 12], [message || (packSize ? `当前：自选材质包（${packSize}x${packSize}）` : "当前：默认材质"), 48]],
-      buttons: [["pack", "载入材质或音效...", x, 68, 200], ...(packSize || mobBank.size || digBank.size || itemBank.size || blockBank.size || stepBank.size ? [["unpack", "恢复默认资源", x, 92, 200]] : []), ["done", "完成", x, gh - 27, 200]] };
+      buttons: [["pack", "载入材质或音效...", x, 68, 200], ...(packSize || mobBank.size || digBank.size || itemBank.size || blockBank.size || stepBank.size || uiBank.size ? [["unpack", "恢复默认资源", x, 92, 200]] : []), ["done", "完成", x, gh - 27, 200]] };
     if (screen === "controls") {
       // 放在正上方；屏幕窄、会压到右上角那排按键时往下挪
       const w = Math.min(98, Math.floor((gw - 16) / 3)), left = Math.floor((gw - w * 3 - 8) / 2), k = guiPx / (devicePixelRatio || 1), row = touchDefaults(), last = row.tInv[1] < viewH() / 2 ? row.tInv : row.tDebug;
@@ -7340,7 +7347,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const [r, g, b] = mean.map(v => Math.floor(v * bright / top));
     return stackOf(suit[0].b, 1, harm(suit[0]) + HUED * ((r << 16 | g << 8 | b) + 1));
   }
-  const useGrid = () => { const made = crafted(); nextMap = null; if (made) { statOf("m", made.b, made.n); learnMade(made); } grid.forEach((s, i) => { if (s && --s.n <= 0) grid[i] = s.b === MILK || s.b === LAVA_BUCKET || s.b === WATER_BUCKET ? stackOf(BUCKET, 1) : null; }); };   // 桶会留下来
+  const useGrid = () => { const made = crafted(); nextMap = null; if (made) { if (made.b === FILLED_MAP) uiClip("cartography_table/drawmap"); statOf("m", made.b, made.n); learnMade(made); } grid.forEach((s, i) => { if (s && --s.n <= 0) grid[i] = s.b === MILK || s.b === LAVA_BUCKET || s.b === WATER_BUCKET ? stackOf(BUCKET, 1) : null; }); };   // 桶会留下来
   const lists = () => opened?.table ? [grid, store, inv] : opened?.furnace ? [opened.furnace.in, opened.furnace.fuel, opened.furnace.out, store, inv] : opened ? [...opened.boxes, store, inv] : own ? [grid, store, inv, offhand] : tab === STORAGE ? [store, inv, offhand] : [inv];
   const EMPTY = ["noHelmet", "noChestplate", "noLeggings", "noBoots"];   // 空盔甲格里的图案
   const panel = () => { const w = guiWide(); return [bookOn() && !bookNarrow() ? 177 + Math.floor((w - PW - 200) / 2) : Math.floor((w - PW) / 2), Math.floor((guiHigh() - PH) / 2)]; };
@@ -9232,7 +9239,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       p += 46 + nameLen + extra + note;
       const key = Object.keys(NEEDED).find(k => name.endsWith("assets/minecraft/textures/" + NEEDED[k]));
       const song = /assets\/minecraft\/sounds\/records\/(\w+)\.ogg$/.exec(name);
-      const voice = mobPattern.test(name) || digPattern.test(name) || itemPattern.test(name) || blockPattern.test(name) || stepPattern.test(name);
+      const voice = mobPattern.test(name) || digPattern.test(name) || itemPattern.test(name) || blockPattern.test(name) || stepPattern.test(name) || uiPattern.test(name);
       if (!key && !song && !voice) continue;
       const head = new DataView(await file.slice(local, local + 30).arrayBuffer());
       const at = local + 30 + head.getUint16(26, true) + head.getUint16(28, true);
@@ -9466,7 +9473,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       const found = await readZip(file);
       let count = 0, saved = true;
       for (const [pattern, install, id] of [
-        [stepPattern, useStepPack, "stepAudio"], [blockPattern, useBlockPack, "blockAudio"], [itemPattern, useItemPack, "itemAudio"],
+        [uiPattern, useUiPack, "uiAudio"], [stepPattern, useStepPack, "stepAudio"], [blockPattern, useBlockPack, "blockAudio"], [itemPattern, useItemPack, "itemAudio"],
         [digPattern, useDigPack, "digAudio"], [mobPattern, useMobPack, "mobAudio"]
       ]) {
         const clips = {};
@@ -9484,6 +9491,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   };
   $("unpack").onclick = async () => {
     await applyPack();
+    useUiPack(builtInUi);
+    try { await withStore(s => s.delete("uiAudio")); } catch {}
     useStepPack(builtInStep);
     try { await withStore(s => s.delete("stepAudio")); } catch {}
     useBlockPack(builtInBlock);
@@ -11745,6 +11754,27 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     return key === "wet_sponge" ? "sponge/wet_sponge" : key;
   }
   const builtInStep = {};
+  const builtInUi = {};
+  const uiPattern = /(?:^|\/)ui\/(toast\/(?:in|out|challenge_complete)|cartography_table\/drawmap)\d*\.ogg$/i;
+  const uiBank = new Map(), uiLast = new Map();
+  function useUiPack(files) {
+    uiBank.clear(); uiLast.clear(); decodedMob.clear();
+    for (const [name, file] of Object.entries(files)) {
+      const match = uiPattern.exec(name.toLowerCase());
+      if (!match) continue;
+      if (!uiBank.has(match[1])) uiBank.set(match[1], []);
+      uiBank.get(match[1]).push(file);
+    }
+  }
+  function uiClip(key) {
+    const list = uiBank.get(key);
+    if (!list || (!playing && !invOpen) || document.hidden || sound?.state !== "running") return;
+    const now = performance.now();
+    if (now - (uiLast.get(key) ?? -Infinity) < 100) return;
+    uiLast.set(key, now);
+    const s = state();
+    return playSpatialClip(list, [s[0],s[1]+eyeHeight(),s[2]], 16, key === "toast/challenge_complete" ? 0.48 : 0.36, 1, true, true);
+  }
   const stepPattern = /(?:^|\/)step\/(cloth|coral|grass|gravel|ladder|sand|scaffold|snow|stone|wet_grass|wood)\d*\.ogg$/i;
   const stepBank = new Map();
   function useStepPack(files) {
@@ -11847,7 +11877,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
   }
   function enableMobAudio() {
-    if ((!mobBank.size && !digBank.size && !itemBank.size && !blockBank.size && !stepBank.size) || sound?.state === "running") return;
+    if ((!mobBank.size && !digBank.size && !itemBank.size && !blockBank.size && !stepBank.size && !uiBank.size) || sound?.state === "running") return;
     try {
       sound ??= new AudioContext();
       sound.resume().catch(() => {});
@@ -11876,7 +11906,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       k === "ghast" ? 48 : event === "step" ? 12 : 20,
       event === "step" ? 0.19 : event === "idle" ? 0.34 : 0.62, m.baby < 0 ? 1.4 : 1);
   }
-  async function playSpatialClip(list, p, range, volume, rate, ui = false) {
+  async function playSpatialClip(list, p, range, volume, rate, ui = false, fixedPitch = false) {
     if (!list || (!playing && !(ui && invOpen)) || document.hidden || sound?.state !== "running" || mobVoices >= 16) return;
     const s = state(), dx = p[0]-s[0], dz = p[2]-s[2];
     const distance = Math.hypot(dx, p[1]-s[1]-eyeHeight(), dz);
@@ -11892,7 +11922,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       if ((!playing && !(ui && invOpen)) || document.hidden || ctx.state !== "running" || !decodedMob.has(file)) return;
       const src = ctx.createBufferSource(), gain = ctx.createGain(), pan = ctx.createStereoPanner();
       src.buffer = buffer;
-      src.playbackRate.value = rate * (0.95 + Math.random() * 0.1);
+      src.playbackRate.value = fixedPitch ? rate : rate * (0.95 + Math.random() * 0.1);
       gain.gain.value = volume * (1-distance/range);
       pan.pan.value = clamp((dx*Math.cos(yaw)+dz*Math.sin(yaw))/Math.max(1,distance), -1, 1);
       src.connect(gain).connect(pan).connect(ctx.destination);
@@ -15498,6 +15528,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   useItemPack(builtInItem);
   useBlockPack(builtInBlock);
   useStepPack(builtInStep);
+  useUiPack(builtInUi);
+  try { const clips = await withStore(s => s.get("uiAudio")); if (clips) useUiPack(clips); } catch {}
   try { const steps = await withStore(s => s.get("stepAudio")); if (steps) useStepPack(steps); } catch {}
   try { const pack = await withStore(s => s.get("blockAudio")); if (pack) useBlockPack(pack); } catch {}
   try { const clips = await withStore(s => s.get("itemAudio")); if (clips) useItemPack(clips); } catch {}
