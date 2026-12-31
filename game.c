@@ -52,7 +52,7 @@ static short table[TABLE * TABLE], links[SLOTS][4];   // links：东、西、南
 static int slotX[SLOTS], slotZ[SLOTS];
 static double state[15];   // 0-2 位置, 3 竖直速度, 4 着地, 5 命中, 6-8 命中方块, 9-11 放置位置, 12-13 水平速度, 14 玩家身高
 static struct Vertex { float x, y, z; u32 info; } mesh[SEC * SEC * SEC * 36];
-static u8 area[80 * 80 * 160], fresh[CHUNK], freshExt[CHUNK];   // 生成地形用的草稿；做好的一整个区块
+static u8 area[80 * 80 * 208], fresh[CHUNK], freshExt[CHUNK];   // 生成地形用的草稿；做好的一整个区块
 static u32 queue[QUEUE], touched[TOUCHED], known[HASH];   // known：touched 里已有哪些格子（散列表，存编号 + 1）
 static u8 level[QUEUE], before[TOUCHED];
 static int head, tail, touchedCount, lit;
@@ -500,7 +500,8 @@ static float wave(float a) {   // a 以半圈为单位
 static u32 dice;
 static inline float rnd(void) { dice += 0x6D2B79F5u; u32 t = (dice ^ dice >> 15) * (1 | dice); t ^= t + (t ^ t >> 7) * (61 | t); return (float)((t ^ t >> 14) >> 8) / 16777216.0f; }
 // ---- 洞穴（地形版本 6）。噪声的种类、频率和公式按原版 1.18 起的主世界；随机数是自己的，所以同一个种子和原版的洞不一样 ----
-enum { LOW = MINY, HIGH = 80, DEEP = HIGH - LOW, SURF_SEA = 62 };   // 一个区块的底稿：-64 到 79 层
+enum { LOW = MINY, SURF_SEA = 62, TALLEST = 128 };
+static int HIGH = 80, DEEP = 144;   // 一个区块的底稿：-64 到 79 层；有高山的地形（版本 15 起）到 127 层
 typedef double real;
 static inline real dabs(real v) { return __builtin_fabs(v); }
 static inline real dfloor(real v) { return __builtin_floor(v); }
@@ -560,6 +561,7 @@ static inline real mapped(int kind, real x, real y, real z, real from, real to) 
 static int caveSeed;
 // ---- 底稿缓存：每个区块挖好洞、灌好水的样子，周围 5x5 个区块都要用到 ----
 static u8 *drafts;              // side x side 份，每份 256 * DEEP 格
+static u32 draftBytes;   // 底稿一共占多少
 static int side, *draftX, *draftZ;
 static struct Pool { int gx, gy, gz, ok, x, y, z, level, lava; } pools[4096];
 static u32 heap(u32 bytes) {
@@ -568,11 +570,13 @@ static u32 heap(u32 bytes) {
 }
 // 换了视距：缓存至少要有 n x n 份。旧的还给页池。返回 1 表示内存搬过家
 int EXPORT(cave_cache)(int n) {
-  if (n <= side) return 0;
-  u32 cells = (u32)n * n, p = heap(cells * 256 * DEEP + cells * 8);
+  if (n < side) n = side;
+  u32 cells = (u32)n * n, need = cells * 256 * DEEP;
+  if (n == side && need <= draftBytes) return 0;
+  u32 p = heap(need + cells * 8);
   if (!p) return 0;
-  if (drafts) for (u8 *q = drafts, *end = drafts + (u32)side * side * 256 * DEEP; q + 4096 <= end; q += 4096) freePage(q);
-  side = n; drafts = (u8 *)p; draftX = (int *)(p + cells * 256 * DEEP); draftZ = draftX + cells;
+  if (drafts) for (u8 *q = drafts, *end = drafts + draftBytes; q + 4096 <= end; q += 4096) freePage(q);
+  side = n; draftBytes = need; drafts = (u8 *)p; draftX = (int *)(p + need); draftZ = draftX + cells;
   for (u32 i = 0; i < cells; i++) draftX[i] = 0x7FFFFFFF;
   return 1;
 }
@@ -604,9 +608,17 @@ void EXPORT(cave_seed)(int seed) {
 
 int EXPORT(surface_at)(int x, int z);
 // ---- 生物群系（地形版本 12 起）：温度、湿度、侵蚀度三张慢慢变化的图，按原版 1.18 起的表格挑。没有丛林、黑森林这些，用相近的代替 ----
-enum { PLAINS, FOREST, BIRCH_FOREST, TAIGA, SNOWY_PLAINS, SNOWY_TAIGA, DESERT, SAVANNA, SWAMP, OCEAN = 10, RIVER, FROZEN_RIVER, BEACH };
-static int biomes;   // 地形里有没有生物群系；2：还有海洋、河流和沙滩（地形版本 14 起）
-void EXPORT(use_biomes)(int on) { biomes = on; }
+enum { PLAINS, FOREST, BIRCH_FOREST, TAIGA, SNOWY_PLAINS, SNOWY_TAIGA, DESERT, SAVANNA, SWAMP, OCEAN = 10, RIVER, FROZEN_RIVER, BEACH, HILLS };
+static int biomes;   // 地形里有没有生物群系；2：还有海洋、河流和沙滩（地形版本 14 起）；3：还有高山（15 起）
+// 底稿的高度跟着变，原来的地方不够就换一块；实在没有内存就少留几份。返回 1 表示内存搬过家
+int EXPORT(use_biomes)(int on) {
+  biomes = on; HIGH = on > 2 ? TALLEST : 80; DEEP = HIGH - LOW;
+  if (!drafts) return 0;
+  for (int i = 0; i < side * side; i++) draftX[i] = 0x7FFFFFFF;
+  int moved = cave_cache(side);
+  while ((u32)side * side * 256 * DEEP > draftBytes) side--;
+  return moved;
+}
 static float climate(int x, int z, float scale, u32 salt) {
   u32 s = ((u32)caveSeed ^ salt) * 2246822519u;
   return noise(x, z, scale, s) * 0.62f + noise(x + 77, z - 31, scale * 0.43f, s + 668265263u) * 0.26f + noise(x, z, scale * 0.13f, s + 1274126177u) * 0.12f;
@@ -630,6 +642,13 @@ static float rivery(int x, int z) {
   float r = climate(x, z, 360, 0x21FE) - 0.5f;
   return ramp((0.021f - (r < 0 ? -r : r)) * 70);
 }
+// 有多像高山，0 到 1：沼泽和河的两边不隆起来
+static float hilly(int x, int z) {
+  float up = ramp((climate(x, z, 520, 0x3E11) - 0.615f) * 13);
+  if (up <= 0) return 0;
+  float r = climate(x, z, 360, 0x21FE) - 0.5f;
+  return up * (1 - swampy(x, z)) * (1 - ramp((0.06f - (r < 0 ? -r : r)) * 25));
+}
 int EXPORT(biome_at)(int x, int z) {
   if (!biomes) return PLAINS;
   if (biomes > 1) {
@@ -642,6 +661,7 @@ int EXPORT(biome_at)(int x, int z) {
     { SNOWY_PLAINS, SNOWY_PLAINS, SNOWY_PLAINS, SNOWY_TAIGA, SNOWY_TAIGA }, { PLAINS, PLAINS, FOREST, TAIGA, TAIGA },
     { PLAINS, PLAINS, FOREST, BIRCH_FOREST, FOREST }, { SAVANNA, SAVANNA, FOREST, FOREST, FOREST }, { DESERT, DESERT, DESERT, DESERT, DESERT } };
   if (swampy(x, z) > 0.5f) return SWAMP;
+  if (biomes > 2 && hilly(x, z) > 0.45f) return HILLS;
   float heat = heatAt(x, z), damp = climate(x, z, 300, 0x3D9B);
   return TABLE[heat < 0.305f ? 0 : heat < 0.42f ? 1 : heat < 0.56f ? 2 : heat < 0.68f ? 3 : 4][damp < 0.35f ? 0 : damp < 0.46f ? 1 : damp < 0.54f ? 2 : damp < 0.64f ? 3 : 4];
 }
@@ -652,6 +672,10 @@ static int surfaceTop(int x, int z) {
   h = noise(x, z, 34.0f, s) * 14.0f + h;
   h = noise(x, z, 6.0f, s + 198677742u) * 1.5f + h;
   if (biomes) { float wet = swampy(x, z); if (wet > 0) h += (5.2f + noise(x, z, 9.0f, s + 77u) * 4.2f - h) * wet; }
+  if (biomes > 2) {
+    float up = hilly(x, z);
+    if (up > 0) { h += up * (8 + noise(x, z, 47.0f, s + 151u) * 38 + noise(x, z, 16.0f, s + 163u) * 11); if (h > 70) h = 70; }
+  }
   if (biomes > 1) {
     float sea = oceanic(x, z), flow = sea < 1 ? rivery(x, z) : 0;
     if (flow > 0) { float bed = 1.2f + noise(x, z, 11.0f, s + 91u) * 2.4f; if (h > bed) h += (bed - h) * flow; }
@@ -854,8 +878,9 @@ static const u8 *draftOf(int cx, int cz) {
   draft = drafts + (u32)i * 256 * DEEP;
   if (draftX[i] == cx && draftZ[i] == cz) return draft;
   draftX[i] = cx; draftZ[i] = cz; draftCx = cx; draftCz = cz;
-  enum { ROWS = DEEP / 8 + 1 };
-  static real grid[5][ROWS][5], thin[4][5][ROWS][5];   // 每 4x8x4 格算一次，中间插值（和原版一样）
+  enum { MOST = (TALLEST - LOW) / 8 + 1 };
+  const int ROWS = DEEP / 8 + 1;
+  static real grid[5][MOST][5], thin[4][5][MOST][5];   // 每 4x8x4 格算一次，中间插值（和原版一样）
   static short tops[256];
   for (int k = 0; k < 256; k++) tops[k] = surfaceTop(cx * 16 + (k & 15), cz * 16 + (k >> 4));
   for (int a = 0; a < 5; a++) for (int c = 0; c < 5; c++) {
@@ -904,6 +929,7 @@ static const u8 *draftOf(int cx, int cz) {
     for (int y = top + 1; y <= SURF_SEA; y++) draft[(y - LOW) * 256 + k] = WATER;
     // 露出来的地面：离地表 8 格以内才有草皮，下面 3 层泥土；水下是泥土
     int land = biomes ? biome_at(x, z) : PLAINS, dry = land == DESERT || land == BEACH, floor = land == OCEAN || (land == BEACH && top < SURF_SEA - 5);   // 沙漠：3 到 4 格沙子（悬空的地方是砂岩），下面几格砂岩
+    if (land == HILLS && noise(x, z, 13.0f, s + 211u) * 0.7f + noise(x, z, 5.0f, s + 223u) * 0.3f > 0.64f) soil = 0;   // 高山上东一片西一片露着石头
     if (floor) for (int y = top, n = 0; n < 4 && y >= top - 8; y--) {   // 海底：3、4 格沙砾，悬空的地方留着石头
       u8 *cell = &draft[(y - LOW) * 256 + k];
       if (*cell != 2) { n = 0; continue; }
@@ -929,7 +955,8 @@ static const u8 *draftOf(int cx, int cz) {
 }
 // 把 (cx, cz) 周围 5x5 个区块的底稿拼进草稿（80x80 格，-64 到 95 层）。最外一圈只要地表附近的
 void EXPORT(caverns)(int cx, int cz) {
-  enum { N = 80, SPAN = 160, SKIN = 48 - LOW };
+  const int SPAN = HIGH > 80 ? 208 : 160;
+  enum { N = 80, SKIN = 48 - LOW };
   __builtin_memset(area, 2, N * N * SKIN);
   __builtin_memset(area + N * N * DEEP, 0, N * N * (SPAN - DEEP));
   for (int c = 0; c < 5; c++) for (int a = 0; a < 5; a++) {
@@ -939,7 +966,7 @@ void EXPORT(caverns)(int cx, int cz) {
   }
   // 水和熔岩旁边、下面空着的地方用石头堵上，免得悬着一面水墙
   static const int SIDE[5] = { 1, -1, N, -N, N * N };
-  for (int y = 1; y <= SURF_SEA - LOW; y++) for (int k = 15; k < N - 15; k++) for (int x = 15; x < N - 15; x++) {
+  for (int y = 1, most = HIGH > 80 ? DEEP - 2 : SURF_SEA - LOW; y <= most; y++) for (int k = 15; k < N - 15; k++) for (int x = 15; x < N - 15; x++) {
     u8 *p = &area[(y * N + k) * N + x];
     if (*p) continue;
     for (int n = 0; n < 5; n++) if (fluid(p[SIDE[n]])) { *p = 2; break; }
@@ -953,7 +980,8 @@ static const struct { int block, size, tries, low, high, peak, hide; } VEINS[] =
   { 13, 9, 40, -64, 32, 1, 50 }, { 13, 9, 5, -64, -48, 0, 50 },
   { DIAMOND_ORE, 4, 70, -144, 16, 1, 50 }, { DIAMOND_ORE, 8, 20, -64, -4, 0, 50 }, { DIAMOND_ORE, 12, 1, -144, 16, 1, 70 }, { DIAMOND_ORE, 8, 40, -144, 16, 1, 100 },
   { RED_ORE, 8, 40, -64, 15, 0, 0 }, { RED_ORE, 8, 80, -96, -32, 1, 0 },
-  { LAPIS_ORE, 7, 20, -32, 32, 1, 0 }, { LAPIS_ORE, 7, 40, -64, 64, 0, 100 } };   // 钻石从地形版本 7（caves = 2）起有，红石从 8（caves = 3）起有，青金石从 11（caves = 4）起有
+  { LAPIS_ORE, 7, 20, -32, 32, 1, 0 }, { LAPIS_ORE, 7, 40, -64, 64, 0, 100 },
+  { 12, 9, 900, 80, 384, 1 } };   // 钻石从地形版本 7（caves = 2）起有，红石从 8（caves = 3）起有，青金石从 11（caves = 4）起有
 // 区块 (cx, cz) 的矿脉写进草稿。草稿的最小角是 (x0, low, z0)，n x n 格，到 high - 1 层；top 以上没有石头，不用试
 // ==== 下界（原版 noise_settings/nether.json 和下界荒地的地表规则）====
 static struct Octave base[40], extraN[3][18];   // base：0-7 主噪声，8-23 下限，24-39 上限（都是频率从高到低）
@@ -1057,7 +1085,7 @@ void EXPORT(veins)(int seed, int cx, int cz, int x0, int z0, int n, int low, int
   own = (own ^ own >> 15) * 0x2C1B3C6Du; own ^= own >> 13;
   int layer = n * n;
   for (int v = 0; v < (int)(sizeof VEINS / sizeof *VEINS); v++) {
-    if ((VEINS[v].block == DIAMOND_ORE && caves < 2) || (VEINS[v].block == RED_ORE && caves < 3) || (VEINS[v].block == LAPIS_ORE && caves < 4)) continue;
+    if ((VEINS[v].block == DIAMOND_ORE && caves < 2) || (VEINS[v].block == RED_ORE && caves < 3) || (VEINS[v].block == LAPIS_ORE && caves < 4) || (v == 15 && caves < 5)) continue;   // 高山上的铁矿从 15 起有
     dice = own + v * 0x9E3779B9u;
     int size = VEINS[v].size, count = (int)((float)VEINS[v].tries / 10 + rnd()), span = VEINS[v].high - VEINS[v].low;
     for (int t = 0; t < count; t++) {
