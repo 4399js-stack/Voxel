@@ -52,7 +52,7 @@ static short table[TABLE * TABLE], links[SLOTS][4];   // links：东、西、南
 static int slotX[SLOTS], slotZ[SLOTS];
 static double state[15];   // 0-2 位置, 3 竖直速度, 4 着地, 5 命中, 6-8 命中方块, 9-11 放置位置, 12-13 水平速度, 14 玩家身高
 static struct Vertex { float x, y, z; u32 info; } mesh[SEC * SEC * SEC * 36];
-static u8 area[80 * 80 * 160], fresh[CHUNK];   // 生成地形用的草稿；做好的一整个区块
+static u8 area[80 * 80 * 160], fresh[CHUNK], freshExt[CHUNK];   // 生成地形用的草稿；做好的一整个区块
 static u32 queue[QUEUE], touched[TOUCHED], known[HASH];   // known：touched 里已有哪些格子（散列表，存编号 + 1）
 static u8 level[QUEUE], before[TOUCHED];
 static int head, tail, touchedCount, lit;
@@ -145,6 +145,9 @@ int EXPORT(glow_ptr)(void) { return (int)glowPage; }
 int EXPORT(ticky_ptr)(void) { return (int)ticky; }
 int EXPORT(loose_ptr)(void) { return (int)loose; }
 int EXPORT(fresh_ptr)(void) { return (int)fresh; }
+int EXPORT(fresh_ext_ptr)(void) { return (int)freshExt; }
+static int withExt;
+void EXPORT(use_ext)(int on) { withExt = on; }   // 下一个载入的区块带状态（建筑里的石砖）
 int EXPORT(dirty_chunk_ptr)(void) { return (int)dirtyChunk; }
 int EXPORT(dirty_ptr)(void) { return (int)dirty; }
 int EXPORT(mesh_ptr)(void) { return (int)mesh; }
@@ -329,6 +332,7 @@ void EXPORT(add_chunk)(int s, int cx, int cz) {
     int sec = s * NY + k, open = 0, tick = 0, js = 0;
     const u8 *b = fresh + k * 4096;
     blockPage[sec] = keep(b);
+    if (withExt) extPage[sec] = keep(freshExt + k * 4096);
     dirty[sec] = CLEAN;
     if (blockPage[sec] == noLight) { open = 4096; for (int i = 0; i < 4096; i++) sky[i] = roof[i & 255]; skyPage[sec] = keep(sky); glowPage[sec] = noLight; }
     else {
@@ -598,9 +602,10 @@ void EXPORT(cave_seed)(int seed) {
   for (int i = 0; i < 4096; i++) pools[i].ok = 0;
 }
 
+int EXPORT(surface_at)(int x, int z);
 // ---- 生物群系（地形版本 12 起）：温度、湿度、侵蚀度三张慢慢变化的图，按原版 1.18 起的表格挑。没有丛林、黑森林这些，用相近的代替 ----
-enum { PLAINS, FOREST, BIRCH_FOREST, TAIGA, SNOWY_PLAINS, SNOWY_TAIGA, DESERT, SAVANNA, SWAMP };
-static int biomes;   // 地形里有没有生物群系
+enum { PLAINS, FOREST, BIRCH_FOREST, TAIGA, SNOWY_PLAINS, SNOWY_TAIGA, DESERT, SAVANNA, SWAMP, OCEAN = 10, RIVER, FROZEN_RIVER, BEACH };
+static int biomes;   // 地形里有没有生物群系；2：还有海洋、河流和沙滩（地形版本 14 起）
 void EXPORT(use_biomes)(int on) { biomes = on; }
 static float climate(int x, int z, float scale, u32 salt) {
   u32 s = ((u32)caveSeed ^ salt) * 2246822519u;
@@ -615,8 +620,24 @@ static float swampy(int x, int z) {
   float heat = heatAt(x, z), a = (heat - 0.32f) * 16, b = (0.58f - heat) * 16;
   return ramp(flat < a ? flat < b ? flat : b : a < b ? a : b);
 }
+// 有多像海底、河底，0 到 1。出生点附近不会是大海
+static float oceanic(int x, int z) {
+  float dx = x - 64, dz = z - 64, far = (dx * dx + dz * dz) / 360000, c = climate(x, z, 700, 0x0CEA);
+  if (far < 1) c += (1 - far) * 0.25f;
+  return ramp((0.435f - c) * 22);
+}
+static float rivery(int x, int z) {
+  float r = climate(x, z, 360, 0x21FE) - 0.5f;
+  return ramp((0.021f - (r < 0 ? -r : r)) * 70);
+}
 int EXPORT(biome_at)(int x, int z) {
   if (!biomes) return PLAINS;
+  if (biomes > 1) {
+    float sea = oceanic(x, z);
+    if (sea > 0.5f) return OCEAN;
+    if (sea > 0.2f) return BEACH;
+    if (rivery(x, z) > 0.62f) return heatAt(x, z) < 0.305f ? FROZEN_RIVER : RIVER;
+  }
   static const u8 TABLE[5][5] = {
     { SNOWY_PLAINS, SNOWY_PLAINS, SNOWY_PLAINS, SNOWY_TAIGA, SNOWY_TAIGA }, { PLAINS, PLAINS, FOREST, TAIGA, TAIGA },
     { PLAINS, PLAINS, FOREST, BIRCH_FOREST, FOREST }, { SAVANNA, SAVANNA, FOREST, FOREST, FOREST }, { DESERT, DESERT, DESERT, DESERT, DESERT } };
@@ -631,8 +652,14 @@ static int surfaceTop(int x, int z) {
   h = noise(x, z, 34.0f, s) * 14.0f + h;
   h = noise(x, z, 6.0f, s + 198677742u) * 1.5f + h;
   if (biomes) { float wet = swampy(x, z); if (wet > 0) h += (5.2f + noise(x, z, 9.0f, s + 77u) * 4.2f - h) * wet; }
+  if (biomes > 1) {
+    float sea = oceanic(x, z), flow = sea < 1 ? rivery(x, z) : 0;
+    if (flow > 0) { float bed = 1.2f + noise(x, z, 11.0f, s + 91u) * 2.4f; if (h > bed) h += (bed - h) * flow; }
+    if (sea > 0) { float bed = noise(x, z, 31.0f, s + 113u) * 9 + noise(x, z, 12.0f, s + 127u) * 3; h += (bed - 11 - h) * sea; return toInt(h + 20) + 35; }
+  }
   return toInt(h) + 55;
 }
+int EXPORT(surface_at)(int x, int z) { return surfaceTop(x, z); }
 // ---- 噪声洞穴：芝士、意面、面条和柱子。大于 0 是石头 ----
 static real rare2(real v) { return v < -0.75 ? 0.5 : v < -0.5 ? 0.75 : v < 0.5 ? 1 : v < 0.75 ? 2 : 3; }
 static real rare3(real v) { return v < -0.5 ? 0.75 : v < 0 ? 1 : v < 0.5 ? 1.5 : 2; }
@@ -876,15 +903,21 @@ static const u8 *draftOf(int cx, int cz) {
     int x = cx * 16 + (k & 15), z = cz * 16 + (k >> 4), top = tops[k], soil = biomes || noise(x, z, 11.0f, s + 2445500261u) <= 0.74f, thick = 0;
     for (int y = top + 1; y <= SURF_SEA; y++) draft[(y - LOW) * 256 + k] = WATER;
     // 露出来的地面：离地表 8 格以内才有草皮，下面 3 层泥土；水下是泥土
-    int dry = biomes && biome_at(x, z) == DESERT;   // 沙漠：3 到 4 格沙子（悬空的地方是砂岩），下面几格砂岩
-    if (dry) for (int y = top, n = 0, most = 4 + (int)(noise(x, z, 7.0f, s + 99u) * 6); y >= top - 24; y--) {
+    int land = biomes ? biome_at(x, z) : PLAINS, dry = land == DESERT || land == BEACH, floor = land == OCEAN || (land == BEACH && top < SURF_SEA - 5);   // 沙漠：3 到 4 格沙子（悬空的地方是砂岩），下面几格砂岩
+    if (floor) for (int y = top, n = 0; n < 4 && y >= top - 8; y--) {   // 海底：3、4 格沙砾，悬空的地方留着石头
+      u8 *cell = &draft[(y - LOW) * 256 + k];
+      if (*cell != 2) { n = 0; continue; }
+      if (cell[-256] && !fluid(cell[-256])) *cell = GRAVEL;
+      n++;
+    }
+    else if (dry) for (int y = top, n = 0, most = 4 + (int)(noise(x, z, 7.0f, s + 99u) * 6); y >= top - 24; y--) {
       u8 *cell = &draft[(y - LOW) * 256 + k];
       if (*cell != 2) { n = 0; continue; }
       if (!n && y < top - 8) break;
       if (n < 4) *cell = cell[-256] && !fluid(cell[-256]) ? SAND : SANDSTONE; else if (n < 4 + most) *cell = SANDSTONE;
       n++;
     }
-    for (int y = top; soil && !dry && y >= top - 11; y--) {
+    for (int y = top; soil && !dry && !floor && y >= top - 11; y--) {
       u8 *cell = &draft[(y - LOW) * 256 + k];
       if (*cell != 2) { thick = 0; continue; }
       if (!thick) { if (y < top - 8) break; *cell = cell[256] ? 3 : 1; thick = 1; }
