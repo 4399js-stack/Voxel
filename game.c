@@ -17,16 +17,16 @@ enum { MINY = -64, TALL = 384, SEC = 16, NY = TALL / SEC, CHUNK = 256 * TALL, SL
 // 142-149 耕地（加上湿度 0-7）：高 15/16，挡光的方式和下半格台阶一样，露天的光穿过时减 1；150-157 小麦（加上生长阶段 0-7）；158-161 熔炉（朝北南西东），162-165 烧着的熔炉，发出 13 级光；
 // 117 红石矿石、118 亮着的红石矿石（发出 9 级光）、119 刷怪笼（有碰撞，透光但每格减 1）；
 // 200-214 是状态很多的方块：编号只说是哪一种，状态（0-255）存在另一页里。对外的编号是 512 + (种类 - 200) * 256 + 状态：
-//   200 圆石楼梯、201 橡木楼梯（朝向 + 倒着 4 + 形状 * 8：直、内左、内右、外左、外右）；202 铁门（和橡木门一样，0-15 下半、16-23 上半），32-63 橡木活板门（朝向 + 靠上半格 4 + 开着 8 + 通着电 16），64-95 活塞（朝下上北南西东 + 伸出 8 + 黏性 16）、96-111 活塞头（朝向 + 黏性 8）；
+//   200 圆石楼梯（加 40 是红砖、加 80 是石砖）、201 橡木楼梯（朝向 + 倒着 4 + 形状 * 8：直、内左、内右、外左、外右）；202 铁门（和橡木门一样，0-15 下半、16-23 上半），32-63 橡木活板门（朝向 + 靠上半格 4 + 开着 8 + 通着电 16），64-95 活塞（朝下上北南西东 + 伸出 8 + 黏性 16）、96-111 活塞头（朝向 + 黏性 8），112-127 橡木栅栏门（朝向 + 开着 4 + 通着电 8），128-143 玻璃板、144-159 铁栏杆（北 1 南 2 西 4 东 8 连着）；
 //   203 拉杆、204 石头按钮（0-3 墙上，4-7 地上，8-11 顶上，都加朝向；拉下、按下加 16）；205 石头压力板、206 橡木压力板（1 = 压下）；
 //   207 亮着、208 灭了的红石火把（0 立着，1-4 墙上；亮着发出 7 级光）；209-214 红石粉（信号 0-15 + 16 * 四边连法，北南西东各 0 不连、1 连、2 往上爬，逢三进一）
 //   215 雪（层数 - 1）、216 仙人掌、217 甘蔗（长了几次，0-15）、218 橡木栅栏（北 1 + 南 2 + 西 4 + 东 8 连着）：碰撞高 1.5 格
 //   219 起编号虽然排在后面，却是普通的整块，网格也在这里画：219 荧石、220 南瓜、221-224 南瓜灯（朝北南西东）
 //   225 下界传送门（0 沿 x、1 沿 z）：没有碰撞，发出 11 级光，挖不动
-//   226 青金石块、227 青金石矿石、228 砂岩、229 音符盒（音高 0-24，通着电加 32）、230-235 发射器（朝北南西东上下，状态 1 = 触发过了）、
+//   226 青金石块、227 青金石矿石、228 砂岩（状态不是 0 时是别的整块：1-3 石砖、苔石砖、裂纹石砖，4-8 虫蚀的石头、圆石、三种石砖，9 西瓜，10、11 叠成整格的红砖、石砖台阶，64、128、192 起是棕色蘑菇、红色蘑菇、蘑菇柄，低 6 位是哪几面露着里面）、229 音符盒（音高 0-24，通着电加 32）、230-235 发射器（朝北南西东上下，状态 1 = 触发过了）、
 //   236-238 白桦原木、239-241 云杉原木（竖着、沿 x、沿 z）、242 白桦树叶、244 云杉树叶（加 1 是玩家放的）、246 蛋糕（吃了几口 0-6）
 //   247 圆石、橡木、砂岩、石头台阶（材料 * 2 + 上半格 1），248-251 它们叠成的整格（和对应的整块一样画）、252 红石中继器（朝向 + 延迟 * 4 + 亮着 16 + 锁住 32，高 2/16），253 床（朝向 + 床头 4 + 有人睡 8 + 颜色 * 16，高 9/16，外侧两条腿）
-//   254 几样没有碰撞的零碎：0 白桦树苗、1 云杉树苗、2 蜘蛛网、16-29 动力铁轨、32-45 探测铁轨（走向 0-5 + 通着电 8）、48 正被活塞推着走的方块（碰撞另外交进来，见 extra）
+//   254 几样没有碰撞的零碎：0 白桦树苗、1 云杉树苗、2 蜘蛛网、16-29 动力铁轨、32-45 探测铁轨（走向 0-5 + 通着电 8）、48 正被活塞推着走的方块（碰撞另外交进来，见 extra）、64-95 藤蔓（贴着北 1 南 2 西 4 东 8 上 16）、96-107 南瓜茎、112-123 西瓜茎（长了几级 0-7，8-11 连着北南西东的果实）
 // 78 下界岩、79 灵魂沙（看着是整块，碰撞高 14/16）
 // 121 冰（有碰撞、半透明，光穿过时减 1，网格在 JS 里画）、122 雪块、123 黏土；124 枯萎的灌木（画网格时另外用来表示上面盖着雪的草方块）、125 矮草丛：和花一样没有碰撞、不挡光
 // 80-95 立着的告示牌、96-99 墙上的告示牌（朝北南西东）：没有碰撞、不挡光，流体进不来
@@ -1056,11 +1056,11 @@ void EXPORT(take)(int n, int a, int c, int low, int high) {
 static u8 kinds[256], forms[256][6];   // 见“碰撞”
 // 200-214 号方块由几个长方体拼成，各种状态的都先列好
 struct Form { u8 n, box[9][6]; };
-static struct Form bedForm[8], slabForm[2], repeaterForm, stairForm[256], doorForm[24], leverForm[256], buttonForm[256], plateForm, wireForm[81], snowForm[8], snowBody[8], cactusForm, cactusBody, caneForm, wholeForm, portalForm[2], cakeForm[7], fenceForm[16], fenceBody[16], miscForm[5], trapForm[32], pistonForm[48];   // Body：碰撞用的，比看到的矮一点
+static struct Form bedForm[8], slabForm[2], gateForm[16], gateLook[8], paneForm[16], vineForm[32], stemForm[12], repeaterForm, stairForm[256], doorForm[24], leverForm[256], buttonForm[256], plateForm, wireForm[81], snowForm[8], snowBody[8], cactusForm, cactusBody, caneForm, wholeForm, portalForm[2], cakeForm[7], fenceForm[16], fenceBody[16], miscForm[5], trapForm[32], pistonForm[48];   // Body：碰撞用的，比看到的矮一点
 static const struct Form *formOf(int b, int e) {
-  return b == MISC ? &miscForm[e == 48 ? 4 : e < 2 ? 0 : e == 2 ? 1 : (e & 7) > 1 ? 3 : 2] : b == BED ? &bedForm[e & 7] : b == SLABS ? &slabForm[e & 1] : b == REPEATER ? &repeaterForm : b == CAKE ? &cakeForm[e % 7] : b == SNOW ? &snowBody[e & 7] : b == CACTUS ? &cactusBody : b == CANE ? &caneForm : b == FENCE ? &fenceBody[e & 15] : stair(b) ? &stairForm[e] : b == IRON_DOOR ? e & 64 ? &pistonForm[e < 112 ? e - 64 : 0] : e & 32 ? &trapForm[e & 31] : &doorForm[e < 24 ? e : 0] : b == LEVER ? &leverForm[e] : b == BUTTON ? &buttonForm[e] : b < RED_TORCH ? &plateForm : b >= WIRE ? &wireForm[(((b - WIRE) << 8 | e) >> 4) % 81] : 0;
+  return b == MISC ? e >= 96 ? &stemForm[(e & 15) % 12] : e >= 64 ? &vineForm[e & 31] : &miscForm[e == 48 ? 4 : e < 2 ? 0 : e == 2 ? 1 : (e & 7) > 1 ? 3 : 2] : b == BED ? &bedForm[e & 7] : b == SLABS ? &slabForm[e & 1] : b == REPEATER ? &repeaterForm : b == CAKE ? &cakeForm[e % 7] : b == SNOW ? &snowBody[e & 7] : b == CACTUS ? &cactusBody : b == CANE ? &caneForm : b == FENCE ? &fenceBody[e & 15] : stair(b) ? &stairForm[e] : b == IRON_DOOR ? e >= 128 ? &paneForm[e & 15] : e >= 112 ? &gateForm[e & 15] : e & 64 ? &pistonForm[e < 112 ? e - 64 : 0] : e & 32 ? &trapForm[e & 31] : &doorForm[e < 24 ? e : 0] : b == LEVER ? &leverForm[e] : b == BUTTON ? &buttonForm[e] : b < RED_TORCH ? &plateForm : b >= WIRE ? &wireForm[(((b - WIRE) << 8 | e) >> 4) % 81] : 0;
 }
-static const struct Form *lookForm(int b, int e) { return b == SLABS || b == REPEATER || b == BED || b == MISC ? formOf(b, e) : b == CAKE ? &cakeForm[e % 7] : b == PORTAL ? &portalForm[e & 1] : b >= CUBES ? &wholeForm : b == SNOW ? &snowForm[e & 7] : b == CACTUS ? &cactusForm : b == FENCE ? &fenceForm[e & 15] : formOf(b, e); }   // 选中框
+static const struct Form *lookForm(int b, int e) { return b == IRON_DOOR && e >= 112 && e < 128 ? &gateLook[e & 7] : b == SLABS || b == REPEATER || b == BED || b == MISC ? formOf(b, e) : b == CAKE ? &cakeForm[e % 7] : b == PORTAL ? &portalForm[e & 1] : b >= CUBES ? &wholeForm : b == SNOW ? &snowForm[e & 7] : b == CACTUS ? &cactusForm : b == FENCE ? &fenceForm[e & 15] : formOf(b, e); }   // 选中框
 static inline int solidAt(int x, int y, int z);
 static inline int extAt(int x, int y, int z) { int i = at(x, y, z); return i < 0 ? 0 : extOf(i); }
 int EXPORT(form_of)(int id) { const struct Form *f = id < 512 ? 0 : lookForm(WIDE + ((id - 512) >> 8), id & 255); return (int)f; }
@@ -1228,6 +1228,23 @@ static void wideShapes(void) {
     int d = n >= 16 ? n & 3 : !(n & 4) ? n & 3 : n & 8 ? RIGHT[n & 3] ^ 1 : RIGHT[n & 3];
     add(&doorForm[n], d == 2 ? 13 : 0, 0, d == 0 ? 13 : 0, d == 3 ? 3 : 16, 16, d == 1 ? 3 : 16);
   }
+  for (int e = 0; e < 16; e++) {   // 栅栏门：开着没有碰撞，关着和栅栏一样高 1.5 格；玻璃板、铁栏杆：中间一根，加上连着的几边
+    if (!(e & 4)) { if ((e & 3) < 2) add(&gateForm[e], 0, 0, 6, 16, 24, 10); else add(&gateForm[e], 6, 0, 0, 10, 24, 16); }
+    if (e < 8) { if ((e & 3) < 2) add(&gateLook[e], 0, 0, 6, 16, 16, 10); else add(&gateLook[e], 6, 0, 0, 10, 16, 16); }
+    add(&paneForm[e], 7, 0, e & 1 ? 0 : 7, 9, 16, e & 2 ? 16 : 9);
+    if (e & 12) add(&paneForm[e], e & 4 ? 0 : 7, 0, 7, e & 8 ? 16 : 9, 16, 9);
+  }
+  for (int e = 0; e < 32; e++) {   // 藤蔓：贴着哪几面就有哪几片
+    struct Form *f = &vineForm[e];
+    if (!e) add(f, 0, 0, 0, 16, 16, 16);
+    if (e & 1) add(f, 0, 0, 0, 16, 16, 1);
+    if (e & 2) add(f, 0, 0, 15, 16, 16, 16);
+    if (e & 4) add(f, 0, 0, 0, 1, 16, 16);
+    if (e & 8) add(f, 15, 0, 0, 16, 16, 16);
+    if (e & 16) add(f, 0, 15, 0, 16, 16, 16);
+  }
+  for (int e = 0; e < 8; e++) add(&stemForm[e], 7, 0, 7, 9, e * 2 + 2, 9);
+  add(&stemForm[8], 6, 0, 0, 10, 10, 10); add(&stemForm[9], 6, 0, 6, 10, 10, 16); add(&stemForm[10], 0, 0, 6, 10, 10, 10); add(&stemForm[11], 6, 0, 6, 16, 10, 10);
   for (int e = 0; e < 48; e++) {   // 活塞：收着是整块，伸出去的底座厚 12；头是一片厚 4 的板加一根杆
     struct Form *f = &pistonForm[e];
     int d = (e & 7) % 6, a = d < 2 ? 1 : d < 4 ? 2 : 0, up = d & 1, lo[3] = { 0, 0, 0 }, hi[3] = { 16, 16, 16 }, l2[3] = { 6, 6, 6 }, h2[3] = { 10, 10, 10 };
@@ -1363,7 +1380,7 @@ static int collect(int x0, int y0, int z0, int x1, int y1, int z1) {
         int r = ((y - MINY) & 15) << 4 | (z & 15), full = y < y0 ? 0 : c->full[r] & mask, part = c->part[r] & mask;
         for (; full; full &= full - 1) if (!addBox(cx * 16 + __builtin_ctz(full), y, z, WHOLE)) return 0;
         for (; part; part &= part - 1) { int x = __builtin_ctz(part); int id = c->page[r << 4 | x];
-          if (y < y0 && id != FENCE) continue;
+          if (y < y0 && id != FENCE && id != IRON_DOOR) continue;
           if (id < WIDE) { if (!addBox(cx * 16 + x, y, z, forms[id])) return 0; continue; }
           const struct Form *f = formOf(id, extPage[s * NY + k][r << 4 | x]);
           for (int n = 0; n < f->n; n++) if (!addBox(cx * 16 + x, y, z, f->box[n])) return 0;
@@ -1480,7 +1497,7 @@ int EXPORT(box_blocked)(double x0, double y0, double z0, double x1, double y1, d
         for (; part; part &= part - 1) {
           int i = __builtin_ctz(part), x = cx * 16 + i;
           int id = o->page[r << 4 | i], n = 1;
-          if (y < ya && id != FENCE) continue;
+          if (y < ya && id != FENCE && id != IRON_DOOR) continue;
           const u8 *f = forms[id];
           if (id >= WIDE) { const struct Form *g = formOf(id, extPage[o->sec][r << 4 | i]); n = g->n; f = g->box[0]; }
           for (; n--; f += 6) if (x0 + GAP < x + f[3] / 16.0 && x1 - GAP > x + f[0] / 16.0 && y0 + GAP < y + f[4] / 16.0 && y1 - GAP > y + f[1] / 16.0 && z0 + GAP < z + f[5] / 16.0 && z1 - GAP > z + f[2] / 16.0) return 1;
@@ -1745,6 +1762,11 @@ void EXPORT(look_from)(int x, int y, int z) {
   }
 }
 // i = 槽位 * 24 + 第几段
+// 砂岩那个编号的状态 -> 着色器里的编号；蘑菇块每一面看是盖着皮还是露着里面
+static inline int cubeLook(int e, int f) {
+  static const u8 LOOK[12] = { SANDSTONE, 17, 18, 19, 2, 4, 17, 18, 19, 20, 103, 17 };
+  return e < 12 ? LOOK[e] : e >> f & 1 ? 24 : 20 + (e >> 6);
+}
 int EXPORT(build_section)(int i) {
   dirty[i] = CLEAN;
   trace(i);
@@ -1755,8 +1777,10 @@ int EXPORT(build_section)(int i) {
   for (int y = y0; y < y0 + SEC; y++) for (int z = z0; z < z0 + SEC; z++) for (int x = x0; x < x0 + SEC; x++) {
     int here[3] = { x, y, z }, b = nearB[spot(here)];
     if (!solid(b) || chest(b) || panel(b) || wide(b) || b == ICE) continue;   // 流体的网格在 JS 里生成
+    int extra = b == SANDSTONE ? extPage[i][(y - y0) * 256 + (z - z0) * 16 + x - x0] : 0;
     int over[3] = { x, y + 1, z }, top = b == GRASS ? nearB[spot(over)] : 0, look = top == SNOW || top == SNOW_BLOCK ? SNOWY : b >= DSLAB && b < REPEATER ? (const u8[4]){ 4, 5, SANDSTONE, 2 }[b - DSLAB] : b;
     for (int f = 0; f < 6; f++) {
+      if (extra) look = cubeLook(extra, f);
       int axis = f >> 1, dir = f & 1 ? -1 : 1, first = FIRST[f], second = 3 - axis - first;
       int front[3] = { x, y, z };
       front[axis] += dir;
