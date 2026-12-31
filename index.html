@@ -9229,6 +9229,15 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const EXTRA = Object.values(BLOCKS).filter(b => b.id > WET_SPONGE && b.id < ARROW).sort((a, b) => a.id - b.id).map(b => b.key);
   for (const k of EXTRA) NEEDED[k] = `block/${k}.png`;
   CRACKS.forEach((k, i) => { NEEDED[k] = `block/destroy_stage_${i}.png`; });
+  // 音效文件在包里的路径。直接打包文件夹里的内容时少了最外层的 mob、dig 等，按压缩包的名字补上；认不出就返回空
+  function soundPath(name, zip) {
+    const path = name.replace(/\\/g, "/"), known = p => [mobPattern, digPattern, itemPattern, blockPattern, stepPattern, uiPattern].some(r => r.test(p));
+    if (!/\.ogg$/i.test(path)) return "";
+    if (known(path)) return path;
+    const own = /mob|dig|step|block|item|ui/i.exec(zip)?.[0].toLowerCase(), inner = path.slice(path.indexOf("/") + 1);
+    for (const top of [own, "mob", "block", "item", "ui"]) if (top) for (const p of [path, inner]) if (known(`${top}/${p}`)) return `${top}/${p}`;
+    return "";
+  }
   async function readZip(file) {
     const tail = new DataView(await file.slice(Math.max(0, file.size - 65558)).arrayBuffer());
     let end = tail.byteLength - 22;
@@ -9245,14 +9254,14 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       p += 46 + nameLen + extra + note;
       const key = Object.keys(NEEDED).find(k => name.endsWith("assets/minecraft/textures/" + NEEDED[k]));
       const song = /assets\/minecraft\/sounds\/records\/(\w+)\.ogg$/.exec(name);
-      const voice = mobPattern.test(name) || digPattern.test(name) || itemPattern.test(name) || blockPattern.test(name) || stepPattern.test(name) || uiPattern.test(name);
+      const voice = soundPath(name, file.name);
       if (!key && !song && !voice) continue;
       const head = new DataView(await file.slice(local, local + 30).arrayBuffer());
       const at = local + 30 + head.getUint16(26, true) + head.getUint16(28, true);
       let blob = file.slice(at, at + packed);
       if (method === 8) blob = await new Response(blob.stream().pipeThrough(new DecompressionStream("deflate-raw"))).blob();
       else if (method !== 0) throw new Error("zip 使用了不支持的压缩方式");
-      if (voice) { found[name] = blob; continue; }
+      if (voice) { found[voice] = blob; continue; }
       if (song) { found["disc:" + song[1]] = new Blob([blob], { type: "audio/ogg" }); continue; }
       found[key] = new Blob([blob], { type: key.endsWith("Meta") ? "application/json" : "image/png" });
     }
