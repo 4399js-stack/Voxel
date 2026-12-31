@@ -4862,7 +4862,6 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
 
   // ==== 末影珍珠：扔到哪就到哪，摔 5 点血；20 刻内不能再扔 ====
-  let pearlWait = 0;
   function landPearl(p) {
     if (me.dead) return;
     const s = state();
@@ -4875,7 +4874,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   // 饥饿、中毒：剩几刻
   function effectTick() {
-    if (pearlWait > 0) pearlWait--;
+    if (pearlWait > 0) { pearlWait--; if ([...inv, ...offhand].some(s => s?.b === PEARL)) updateBar(); }
     if (me.hungry > 0) { tire(0.005); me.hungry--; }
     if (me.poison > 0) { if (me.poison % 25 === 0 && me.hp > 1) hurtPlayer(1, "被魔法杀死了", null); me.poison--; }
   }
@@ -5630,13 +5629,14 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   let gui = null;  // 材质包里的快捷栏、选中框、准星图片
   // 耐久条：用过才有，从绿到红
   function wearBar(g, s, x, y) {
+    if (s.b === PEARL && pearlWait > 0) { const f = pearlWait / 20, top = Math.floor(16 * (1 - f)); g.fillStyle = "#ffffff7f"; g.fillRect(x, y + top, 16, Math.ceil(16 * f)); }   // 冷却：盖一层白，从上往下退
     const life = ITEMS[s.b]?.life;
     if (!life || !harm(s)) return;
     const left = Math.max(0, 1 - harm(s) / life);
     g.fillStyle = "#000000"; g.fillRect(x + 2, y + 13, 13, 2);
     g.fillStyle = `hsl(${left * 120} 100% 50%)`; g.fillRect(x + 2, y + 13, Math.round(13 * left), 1);
   }
-  let hadOff = false;
+  let hadOff = false, pearlWait = 0;   // pearlWait：末影珍珠还要冷却几刻
   function updateBar() {
     if (hadOff !== !!offhand[0]) { hadOff = !hadOff; layoutTouch(); }   // 副手那一格出现或消失，潜行键要让位置
     invDirty = true;  // 打开物品栏时捡到东西也要立刻显示
