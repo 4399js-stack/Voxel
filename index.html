@@ -9851,10 +9851,12 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if(now<pumpUntil&&runTasks(Math.min(pumpUntil,now+PUMP_SLICE)))pokePump();
   };
   // 一帧画完以后，看离下一帧还有多久，剩下的时间给区块任务
+  let beat=1000/120, quick=0;   // 屏幕两帧之间隔多久：连着 10 帧都更快才算数，最快按 240 帧
   function openPump(interval,target) {
+    if(interval>2&&interval<beat*0.92){if(++quick>=10){beat=Math.max(1000/240,beat*0.9);quick=0;}}else if(interval>beat*0.92)quick=0;
     // 帧拖长了就少做一点，跟得上再慢慢加回来
     pumpScale=interval>target*1.35?Math.max(0.35,pumpScale*0.92):Math.min(1,pumpScale+0.02);
-    const most=playing?10:14,left=clamp(target-lastCpuFrame-1.5,2,most)*(playing?pumpScale:1);
+    const most=playing?10:14,left=clamp(Math.min(target,Math.max(beat,1000/frameCap(performance.now())))-lastCpuFrame-1.5,2,most)*(playing?pumpScale:1);
     pumpUntil=performance.now()+left;pokePump();
   }
   const gauge = s => {
@@ -15582,14 +15584,14 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       if (!active()) { sync(at); last = at; return 0; }
       if (!running) { reset(at, true); return 0; }
       const total = debt + Math.max(0, at - last), cap = period * maxTicks;
-      last = at; droppedMs += Math.max(0, total - cap); debt = Math.min(cap, total);
+      last = Math.max(last, at); droppedMs += Math.max(0, total - cap); debt = Math.min(cap, total);
       const id = epoch; let n = 0;
       while (debt >= period && n < maxTicks && active() && id === epoch) {
         debt -= period; step(); ticks++; n++;
       }
       sync(now()); return n;
     }
-    function alpha(at = now()) { return !running || !active() ? 1 : Math.max(0, Math.min(1, (debt + Math.max(0, at - last)) / period)); }
+    function alpha(at = now()) { return !running || !active() ? 1 : Math.max(0, Math.min(1, (debt + at - last) / period)); }
     return { reset, sync, wake, alpha, stats: () => ({ ticks, droppedMs, pendingMs: debt, running }) };
   }
   const simulationActive = () => !document.hidden && !busy && (playing || invOpen || liveScreen());
@@ -16505,6 +16507,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const target=1000/Math.min(120,Number.isFinite(cap)?cap:120);
     frameHeadroom=Math.max(1,Math.min(8,frameHeadroom+(target-lastCpuFrame)*0.12));
     planUploads(interval,target);
+    try { simulationClock.wake(now); } catch(err) { console.error(err); }   // 到点的逻辑刻在这一帧里先跑（和原版一样），补间才接得上；计时器只在没有画面时顶替
     sampleRenderPose(now);
     render(now / 1000);
     if (iconPending) { iconPending = false; takeIcon(); }
