@@ -9635,7 +9635,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       const quad=keys[i]-Math.floor(keys[i]/32768)*32768,start=quad*6,at=i*6;
       order[i]=quad;
       if(indices[at]===start)continue;
-      if(i<lo)lo=i;hi=i+1;
+      if(i<lo)lo=i;if(i>=hi)hi=i+1;   // 第一次的范围不能缩小，否则末尾几格从没写进显卡，水面缺一条
       for(let k=0;k<6;k++)indices[at+k]=start+k;
     }
     return lo<hi?[lo*6,hi*6]:null;
