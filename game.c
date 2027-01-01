@@ -47,11 +47,12 @@ static unsigned short openCells[SECTIONS], ticky[SECTIONS], loose[SECTIONS];   /
 static u8 *spare;                           // 空闲页连成一串，每页开头存下一页
 static int spareCount;
 static u8 dirty[SECTIONS], dirtyChunk[SLOTS];
-static u8 sight[SECTIONS][6], shown[SECTIONS];   // sight[段][进来的面]：能从哪些面出去；shown：从镜头那里看得到
+static unsigned short sight[SECTIONS][4];   // 从哪面进来能从哪面出去，按视线朝哪边分开记，见 trace
+static u8 shown[SECTIONS], drawable[SECTIONS];   // shown：这一帧看得到；drawable：有东西可画（JS 填）
 static short table[TABLE * TABLE], links[SLOTS][4];   // links：东、西、南、北的相邻槽位，-1 = 没有载入
 static int slotX[SLOTS], slotZ[SLOTS];
 static double state[15];   // 0-2 位置, 3 竖直速度, 4 着地, 5 命中, 6-8 命中方块, 9-11 放置位置, 12-13 水平速度, 14 玩家身高
-static struct Vertex { float x, y, z; u32 info; } mesh[SEC * SEC * SEC * 36];
+static struct Vertex { float x, y, z; u32 info; } mesh[SEC * SEC * SEC * 24], packed[SEC * SEC * SEC * 24];   // 每面四个顶点；packed：按组排好的
 static u8 area[80 * 80 * 208], fresh[CHUNK], freshExt[CHUNK];   // 生成地形用的草稿；做好的一整个区块
 static u32 queue[QUEUE], touched[TOUCHED], known[HASH];   // known：touched 里已有哪些格子（散列表，存编号 + 1）
 static u8 level[QUEUE], before[TOUCHED];
@@ -150,7 +151,7 @@ static int withExt;
 void EXPORT(use_ext)(int on) { withExt = on; }   // 下一个载入的区块带状态（建筑里的石砖）
 int EXPORT(dirty_chunk_ptr)(void) { return (int)dirtyChunk; }
 int EXPORT(dirty_ptr)(void) { return (int)dirty; }
-int EXPORT(mesh_ptr)(void) { return (int)mesh; }
+int EXPORT(mesh_ptr)(void) { return (int)packed; }
 int EXPORT(state_ptr)(void) { return (int)state; }
 int EXPORT(table_ptr)(void) { return (int)table; }
 int EXPORT(slot_x_ptr)(void) { return (int)slotX; }
@@ -348,7 +349,7 @@ void EXPORT(add_chunk)(int s, int cx, int cz) {
       skyPage[sec] = keep(sky); glowPage[sec] = keep(fire);
       dirty[sec] = DIRTY_LIGHT;
     }
-    __builtin_memset(sight[sec], open ? 63 : 0, 6);
+    for (int q = 0; q < 4; q++) sight[sec][q] = open ? 511 : 0;
     openCells[sec] = open; ticky[sec] = tick; loose[sec] = js;
     for (int L = 0; L < 3; L++) stamp(L, sec);
   }
@@ -365,7 +366,7 @@ void EXPORT(drop_chunk)(int s) {
     freePage(blockPage[i]); freePage(skyPage[i]); freePage(glowPage[i]); freePage(extPage[i]);
     blockPage[i] = glowPage[i] = extPage[i] = noLight; skyPage[i] = fullLight;
     for (int L = 0; L < 3; L++) stamp(L, i);
-    dirty[i] = CLEAN;
+    dirty[i] = CLEAN; drawable[i] = 0;
   }
   dirtyChunk[s] = 0;
 }
@@ -1729,7 +1730,7 @@ int EXPORT(ent_pairs)(void) {
 static const u8 FACES[6][4][3] = {
   {{1,0,1},{1,0,0},{1,1,0},{1,1,1}}, {{0,0,0},{0,0,1},{0,1,1},{0,1,0}}, {{0,1,1},{1,1,1},{1,1,0},{0,1,0}},
   {{0,0,0},{1,0,0},{1,0,1},{0,0,1}}, {{0,0,1},{1,0,1},{1,1,1},{0,1,1}}, {{1,0,0},{0,0,0},{0,1,0},{1,1,0}} };
-static const u8 FIRST[6] = { 1, 1, 0, 0, 0, 1 }, ORDER[6] = { 3, 0, 1, 3, 1, 2 };
+static const u8 FIRST[6] = { 1, 1, 0, 0, 0, 1 }, ORDER[4] = { 3, 0, 1, 2 };   // 两个三角形是 0 1 2 和 0 2 3
 static const u32 UV[4] = { 1u << 26, 1u << 25 | 1u << 26, 1u << 25, 0 };
 // 正在建网格的段连同外面 2 格的方块和光照，先抄到这里，省得每次都去找区块
 enum { PAD = 2, BOX = SEC + PAD * 2 };
@@ -1772,55 +1773,264 @@ static int buried(int s, int k) {
   for (int n = 0; n < 4; n++) if (links[s][n] < 0 || openCells[links[s][n] * NY + k]) return 0;
   return 1;
 }
-// ---- 遮挡剔除（原版 VisGraph）：一段里从哪面能看到哪面，由不挡光的格子连不连通决定 ----
-static void trace(int i) {
-  u8 *see = sight[i];
-  __builtin_memset(see, openCells[i] ? 63 : 0, 6);
-  if (!openCells[i] || openCells[i] > 4096 - 256) return;
-  static u8 done[4096];
-  static unsigned short stack[4096];
-  const u8 *b = blockPage[i];
-  for (int k = 0; k < 4096; k++) done[k] = opaque(b[k]);
-  __builtin_memset(see, 0, 6);
-  for (int from = 0; from < 4096; from++) {
-    int edge = (from & 15) == 0 || (from & 15) == 15 || (from & 240) == 0 || (from & 240) == 240 || from < 256 || from >= 3840;
-    if (!edge) { from |= 15; from--; continue; }   // 里面的格子跳到这一行的另一头
-    if (done[from]) continue;
-    int n = 0, faces = 0;
-    stack[n++] = from; done[from] = 1;
-    while (n) {
-      int c = stack[--n], x = c & 15, z = c >> 4 & 15, y = c >> 8;
-#define GO(ok, to, face) if (ok) { if (!done[to]) { done[to] = 1; stack[n++] = to; } } else faces |= 1 << face;
-      GO(x < 15, c + 1, 0) GO(x > 0, c - 1, 1) GO(y > 0, c - 256, 2) GO(y < 15, c + 256, 3) GO(z < 15, c + 16, 4) GO(z > 0, c - 16, 5)
-#undef GO
-    }
-    for (int f = 0; f < 6; f++) if (faces >> f & 1) see[f] |= faces;
+// ---- 遮挡剔除 ----
+// 视线是直的，在一段里只会朝固定的三个方向走（x、y、z 各选一边），所以连通关系按视线朝向分开算：
+// 四份对应 +x 配上下南北的四种搭配，相反的朝向把进和出倒过来就是。每份 9 位：从轴 a 那面进来、从轴 b 那面出去是第 a * 3 + b 位
+static u8 blocks[256], blocksKnown;   // 哪些编号完全挡光
+static void openRows(const u8 *b, unsigned short rows[16][16]) {   // 每行 16 格，不挡光的是 1
+  if (!blocksKnown) { for (int k = 0; k < 256; k++) blocks[k] = opaque(k); blocksKnown = 1; }
+  for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++, b += 16) {
+    u32 bits = 0;
+    for (int x = 0; x < 16; x++) bits |= (u32)!blocks[b[x]] << x;
+    rows[y][z] = bits;
   }
 }
+// 一行里从 from 开始往 +x 走，能走到哪些格子
+static inline u32 ripple(u32 open, u32 from) { from &= open; return (open & ~(open + from)) | from; }
+static void trace(int i) {
+  unsigned short *see = sight[i];
+  for (int q = 0; q < 4; q++) see[q] = openCells[i] ? 511 : 0;
+  if (!openCells[i] || openCells[i] > 4096 - 256) return;   // 挡光的不到 256 格，挡不断任何两面
+  static unsigned short rows[16][16];
+  openRows(blockPage[i], rows);
+  for (int q = 0; q < 4; q++) {
+    u32 before[16][3], all = 0;
+    __builtin_memset(before, 0, sizeof before);
+    for (int j = 0; j < 16; j++) {
+      int y = q & 1 ? 15 - j : j;
+      u32 last[3] = { 0, 0, 0 };
+      for (int k = 0; k < 16; k++) {
+        u32 open = rows[y][q & 2 ? 15 - k : k];
+        for (int a = 0; a < 3; a++) {
+          u32 r = ripple(open, before[k][a] | last[a] | (a == 0 ? 1 : (a == 1 ? j : k) == 0 ? 0xFFFF : 0));
+          before[k][a] = last[a] = r;
+          if (!r) continue;
+          all |= ((r >> 15) | (j == 15 ? 2 : 0) | (k == 15 ? 4 : 0)) << a * 3;
+        }
+      }
+    }
+    see[q] = all;
+  }
+}
+// 每帧从镜头所在的段出发，一层一层往外找看得到的段。朝向 o 的三位是 x、y、z 往负的方向走。段满足下面几条才算看得到：
+// 从镜头出发、一直朝同一个朝向走能走到它；走到它的那条路上，视线的斜率有一段是全程都通的；它在视野和雾的范围里；
+// 从镜头到它的路上，每隔一段距离截一个面，截面碰到的段里至少有一个看得到
+enum { GRID = 40, SPAN = GRID * 2 + 1, FOG_CUT = 1, ROUND = 2, WET = 4, EXACT = 8 };
+static struct Stop { v128_t low, high, low0, high0; int sec, dx, dy, dz; u32 reach; int dead; } stops[SECTIONS];   // low、high：斜率 y/(x+y)、z/(y+z)、x/(z+x) 的范围
+static int stopCount, stopAt[SECTIONS], order[SECTIONS], drawn, looks[8];   // order：要画的段，由近到远。looks：统计
+static u8 clearAt[SPAN][SPAN][NY];
+static float planes[24];
+static int home[3]; static float in_[3];   // 镜头；它在第几段；在段里的位置
+static float farEnd, fogEnd; static int lookFlags;
 int EXPORT(shown_ptr)(void) { return (int)shown; }
-// 从镜头所在的段出发，一段段往外看，不走回头的方向；走不到的段一定被挡住了。镜头在石头里或世界高度以外时不剔除
-void EXPORT(look_from)(int x, int y, int z) {
-  static int list[SECTIONS];
-  static u8 came[SECTIONS], gone[SECTIONS];
-  int cell = at(x, y, z);
-  if (cell < 0 || opaque(blockOf(cell))) { __builtin_memset(shown, 1, sizeof shown); return; }
-  __builtin_memset(shown, 0, sizeof shown);
-  int head = 0, tail = 0;
-  list[tail++] = cell >> 12; shown[cell >> 12] = 1; came[cell >> 12] = gone[cell >> 12] = 0;
-  while (head < tail) {
-    int i = list[head++], s = i / NY, k = i % NY;
-    for (int d = 0; d < 6; d++) {
-      if (gone[i] >> (d ^ 1) & 1) continue;
-      if (came[i]) { int ok = 0; for (int f = 0; f < 6; f++) if (came[i] >> f & 1 && sight[i][f] >> d & 1) ok = 1; if (!ok) continue; }
-      int j;
-      if (d == 2) { if (!k) continue; j = i - 1; }
-      else if (d == 3) { if (k == NY - 1) continue; j = i + 1; }
-      else { int n = links[s][d < 2 ? d : d - 2]; if (n < 0) continue; j = n * NY + k; }
-      if (shown[j]) { came[j] |= 1 << (d ^ 1); continue; }
-      shown[j] = 1; came[j] = 1 << (d ^ 1); gone[j] = gone[i] | 1 << d;
-      list[tail++] = j;
+int EXPORT(drawable_ptr)(void) { return (int)drawable; }
+int EXPORT(order_ptr)(void) { return (int)order; }
+int EXPORT(planes_ptr)(void) { return (int)planes; }
+int EXPORT(looks_ptr)(void) { return (int)looks; }
+static inline int floorTo(double v) { int i = (int)v; return i > v ? i - 1 : i; }
+static inline int iabs(int v) { return v < 0 ? -v : v; }
+// 盒子（相对镜头）是不是有一部分在前 n 个裁剪面里面
+static int within(float x, float y, float z, float w, float h, float d, int n) {
+  for (const float *p = planes; n--; p += 4)
+    if (p[0] * (p[0] > 0 ? x + w : x) + p[1] * (p[1] > 0 ? y + h : y) + p[2] * (p[2] > 0 ? z + d : z) + p[3] < 0) return 0;
+  return 1;
+}
+static inline float gap(float lo, float size) { return lo > 0 ? lo : lo + size < 0 ? -lo - size : 0; }
+static int inFog(float x, float y, float z) {   // 在雾看得透的范围里
+  if (!(lookFlags & FOG_CUT)) return 1;
+  float a = gap(x, SEC), b = gap(y, SEC), c = gap(z, SEC), flat = a * a + c * c;
+  if (lookFlags & ROUND ? flat + b * b > farEnd * farEnd : flat > farEnd * farEnd || b > farEnd) return 0;
+  if (fogEnd > 0 && !(lookFlags & WET && y + SEC + 1 > 0)) {
+    a = gap(x - 1, SEC + 2); b = gap(y - 1, SEC + 2); c = gap(z - 1, SEC + 2);
+    if (a * a + b * b + c * c > (fogEnd + 0.5f) * (fogEnd + 0.5f)) return 0;
+  }
+  return 1;
+}
+SIMD static struct Stop *meet(int sec, int dx, int dy, int dz) {   // 第一次碰到一段
+  struct Stop *t = &stops[stopCount++];
+  stopAt[sec] = stopCount;
+  t->sec = sec; t->dx = dx; t->dy = dy; t->dz = dz; t->reach = 0;
+  float x = dx * SEC - in_[0], y = dy * SEC - in_[1], z = dz * SEC - in_[2];
+  t->dead = 1;
+  if (!inFog(x, y, z)) { looks[1]++; return t; }
+  // 紧挨着镜头的几段不看视野：视线可能在离镜头不到 0.05 格的地方擦过它们的角
+  if ((iabs(dx) > 1 || iabs(dy) > 1 || iabs(dz) > 1) && !within(x - 1, y - 1, z - 1, SEC + 2, SEC + 2, SEC + 2, 4)) { looks[2]++; return t; }
+  t->dead = 0;
+  const float e = 0.02f, o[3] = { x, y, z }; const int d[3] = { dx, dy, dz };
+  float lo[3], hi[3];
+  for (int a = 0; a < 3; a++) {   // 到镜头的距离，不分正负
+    float p = d[a] > 0 ? o[a] : d[a] < 0 ? -o[a] - SEC : 0, q = d[a] > 0 ? o[a] + SEC : d[a] < 0 ? -o[a] : in_[a] > 8 ? in_[a] : SEC - in_[a];
+    lo[a] = p > e ? p - e : 0; hi[a] = q + e;
+  }
+  v128_t lx = wasm_f32x4_make(lo[0], lo[1], lo[2], 0), hx = wasm_f32x4_make(hi[0], hi[1], hi[2], 1), ly = wasm_f32x4_make(lo[1], lo[2], lo[0], 0), hy = wasm_f32x4_make(hi[1], hi[2], hi[0], 1);
+  t->low0 = wasm_f32x4_div(ly, wasm_f32x4_add(hx, ly)); t->high0 = wasm_f32x4_div(hy, wasm_f32x4_add(lx, hy));
+  return t;
+}
+SIMD static void arrive(struct Stop *t, v128_t low, v128_t high, u32 reach) {
+  low = wasm_f32x4_pmax(low, t->low0); high = wasm_f32x4_pmin(high, t->high0);
+  if (wasm_v128_any_true(wasm_f32x4_gt(low, high))) { looks[3]++; return; }
+  if (t->reach) { low = wasm_f32x4_pmin(low, t->low); high = wasm_f32x4_pmax(high, t->high); }
+  t->low = low; t->high = high; t->reach |= reach;
+}
+// 八个朝向各占三位：第 o 位挪到第 o * 3 位
+static inline u32 octantBits(u32 v) { v = (v | v << 8) & 0xF00F; v = (v | v << 4) & 0xC30C3; return (v | v << 2) & 0x249249; }
+static inline int exits(const unsigned short *see, int o, int in) {   // 朝向 o，从 in 的几面进来，能从哪几面出去
+  int out = 0;
+  if (o & 1) { int m = see[(~o >> 1) & 3]; for (int b = 0; b < 3; b++) if (m >> b * 3 & in) out |= 1 << b; }
+  else { int m = see[(o >> 1) & 3]; for (int a = 0; a < 3; a++) if (in >> a & 1) out |= m >> a * 3 & 7; }
+  return out;
+}
+SIMD static void onward(const struct Stop *p, const u8 *go) {   // go[方向]：从这面出去的有哪些朝向
+  int slot = p->sec / NY, k = p->sec % NY;
+  for (int d = 0; d < 6; d++) {
+    if (!go[d]) continue;
+    int axis = d >> 1, step = d & 1 ? -1 : 1, j;
+    if (axis == 1) { if (k + step < 0 || k + step >= NY) continue; j = p->sec + step; }
+    else { int n = links[slot][axis ? d - 2 : d]; if (n < 0) continue; j = n * NY + k; }
+    struct Stop *t = stopAt[j] ? &stops[stopAt[j] - 1] : meet(j, p->dx + (axis == 0 ? step : 0), p->dy + (axis == 1 ? step : 0), p->dz + (axis == 2 ? step : 0));
+    if (!t->dead) arrive(t, p->low, p->high, octantBits(go[d]) << axis);
+  }
+}
+// 从镜头到这一段的路上，在 t 这么远处截一个面，截到的几段是不是全都看不到
+SIMD static int shutAt(const int *d, float t) {
+  int from[3], to[3];
+  for (int a = 0; a < 3; a++) {
+    float lo = in_[a] + (d[a] * SEC - in_[a]) * t;
+    from[a] = floorTo((lo - 0.01f) / SEC); to[a] = floorTo((lo + SEC * t + 0.01f) / SEC);
+  }
+  for (int x = from[0]; x <= to[0]; x++) for (int z = from[2]; z <= to[2]; z++) {
+    if (iabs(x) > GRID || iabs(z) > GRID) return 0;
+    const u8 *column = clearAt[z + GRID][x + GRID];
+    for (int y = from[1]; y <= to[1]; y++) { int k = home[1] + y; if ((u32)k >= NY || column[k] || (x == d[0] && y == d[1] && z == d[2])) return 0; }
+    if (slotOf(home[0] + x, home[2] + z) < 0) return 0;   // 没载入的地方不知道，当作看得穿
+  }
+  return 1;
+}
+SIMD static int covered(const struct Stop *p) {
+  const int d[3] = { p->dx, p->dy, p->dz };
+  int ax = iabs(d[0]), ay = iabs(d[1]), az = iabs(d[2]), most = ax > ay ? ax : ay;
+  if (az > most) most = az;
+  if (most < 3 || most >= GRID) return 0;
+  // 从这一段的正中往镜头走，每次一段远。正中碰到的那段看得到就不用再查旁边的（多数时候是这样）
+  const float step = 1.0f / (float)most, far = 64;
+  float x = d[0] + 0.5f + far, y = d[1] + 0.5f + far, z = d[2] + 0.5f + far;
+  const float sx = (d[0] + 0.5f - in_[0] / SEC) * step, sy = (d[1] + 0.5f - in_[1] / SEC) * step, sz = (d[2] + 0.5f - in_[2] / SEC) * step;
+  for (int i = most - 1; i > 0; i--) {
+    x -= sx; y -= sy; z -= sz;
+    int k = home[1] + (int)y - (int)far;
+    if ((u32)k >= NY || clearAt[(int)z - (int)far + GRID][(int)x - (int)far + GRID][k]) continue;
+    if (shutAt(d, i * step)) return 1;
+  }
+  return 0;
+}
+SIMD static void show(const struct Stop *p) {
+  shown[p->sec] = 1;
+  if (iabs(p->dx) <= GRID && iabs(p->dz) <= GRID) clearAt[p->dz + GRID][p->dx + GRID][p->sec % NY] = 1;
+  if (drawable[p->sec] && within(p->dx * SEC - in_[0], p->dy * SEC - in_[1], p->dz * SEC - in_[2], SEC, SEC, SEC, 6)) order[drawn++] = p->sec;
+}
+// 镜头那一格能从所在的段的哪几面看出去，八个朝向分开算。格子和方块都没变就用上次的
+static const u8 *exitsFrom(int cell) {
+  static u8 out[8]; static int last = -1; static u32 stampThen; static const u8 *pageThen;
+  int sec = cell >> 12;
+  if (cell == last && pageThen == blockPage[sec] && stampThen == pageStamp[0][sec]) return out;
+  last = cell; pageThen = blockPage[sec]; stampThen = pageStamp[0][sec];
+  static unsigned short rows[16][16];
+  openRows(blockPage[sec], rows);
+  int x = cell & 15, z = cell >> 4 & 15, y = cell >> 8 & 15;
+  for (int o = 0; o < 8; o++) {
+    u32 before[16] = { 0 }, all = 0;
+    for (int j = 0, y1 = y; y1 >= 0 && y1 < 16; y1 += o & 2 ? -1 : 1, j++) {
+      u32 r = 0;
+      for (int k = 0, z1 = z; z1 >= 0 && z1 < 16; z1 += o & 4 ? -1 : 1, k++) {
+        u32 open = rows[y1][z1], start = j || k ? 0 : 1u << x;
+        if (o & 1) { open = __builtin_bitreverse32(open) >> 16; start = __builtin_bitreverse32(start) >> 16; }
+        before[k] = r = ripple(open, before[k] | r | start);
+        if (r) all |= (r >> 15) | (y1 == (o & 2 ? 0 : 15) ? 2 : 0) | (z1 == (o & 4 ? 0 : 15) ? 4 : 0);
+      }
+    }
+    out[o] = all;
+  }
+  return out;
+}
+SIMD static void leave(const struct Stop *p, const u8 *out) {   // out[朝向]：能从哪几面出去
+  u8 go[6] = { 0 };
+  for (int o = 0; o < 8; o++) for (int b = 0; b < 3; b++) if (out[o] >> b & 1) go[b * 2 + (o >> b & 1)] |= 1 << o;
+  onward(p, go);
+}
+SIMD static void visit(int i) {
+  struct Stop *p = &stops[i];
+  if (p->dead || !p->reach) return;
+  if (covered(p)) { looks[4]++; return; }
+  show(p);
+  u8 out[8];
+  for (int o = 0; o < 8; o++) { int in = p->reach >> o * 3 & 7; out[o] = in ? exits(sight[p->sec], o, in) : 0; }
+  leave(p, out);
+}
+// 镜头在世界上面或下面：最上（下）一层的段按离镜头几段分批加进来，和往里走的接上
+SIMD static void enter(int ring, int k, int dy) {
+  for (int dx = -ring; dx <= ring; dx++) for (int side = 0; side < 2; side++) {
+    int dz = ring - iabs(dx);
+    if (side) { if (!dz) continue; dz = -dz; }
+    int slot = slotOf(home[0] + dx, home[2] + dz);
+    if (slot < 0) continue;
+    int sec = slot * NY + k, octants = 0;
+    struct Stop *t = stopAt[sec] ? &stops[stopAt[sec] - 1] : meet(sec, dx, dy, dz);
+    if (t->dead) continue;
+    for (int o = 0; o < 8; o++) if ((o >> 1 & 1) == (dy < 0) && (!dx || (o & 1) == (dx < 0)) && (!dz || (o >> 2 & 1) == (dz < 0))) octants |= 1 << o;
+    arrive(t, t->low0, t->high0, octantBits(octants) << 1);
+  }
+}
+// 镜头在石头里，或者所在的区块没载入：不判断遮挡。先看整个区块在不在视野里，不在就跳过它的 24 段
+SIMD static void scanAll(int slots) {
+  static int count[256];
+  __builtin_memset(count, 0, sizeof count);
+  for (int s = 0; s < slots; s++) {
+    if (slotOf(slotX[s], slotZ[s]) != s) continue;
+    int dx = slotX[s] - home[0], dz = slotZ[s] - home[2];
+    float x = dx * SEC - in_[0], z = dz * SEC - in_[2];
+    if (!within(x, -home[1] * SEC - in_[1], z, SEC, TALL, SEC, 4)) continue;
+    for (int k = 0; k < NY; k++) {
+      int dy = k - home[1];
+      float y = dy * SEC - in_[1];
+      if (!within(x, y, z, SEC, SEC, SEC, 6)) continue;
+      if (!inFog(x, y, z)) { looks[1]++; continue; }
+      struct Stop *t = &stops[stopCount++];
+      t->sec = s * NY + k; stopAt[t->sec] = stopCount; shown[t->sec] = 1;
+      int far = iabs(dx) + iabs(dy) + iabs(dz);
+      t->dx = far > 255 ? 255 : far;
+      if (drawable[t->sec]) { count[t->dx]++; drawn++; }
     }
   }
+  for (int i = 0, at = 0; i < 256; i++) { int n = count[i]; count[i] = at; at += n; }
+  for (int i = 0; i < stopCount; i++) if (drawable[stops[i].sec]) order[count[stops[i].dx]++] = stops[i].sec;
+}
+// 返回要画几段。reach：渲染距离（格）；fog：雾在多远以外完全不透明，0 是没有这种雾；slots：用过的槽位数
+SIMD int EXPORT(look)(double x, double y, double z, double reach, double fog, int flags, int slots) {
+  for (int i = 0; i < stopCount; i++) { shown[stops[i].sec] = 0; stopAt[stops[i].sec] = 0; }
+  __builtin_memset(looks, 0, sizeof looks);
+  stopCount = drawn = 0; farEnd = (float)reach; fogEnd = (float)fog; lookFlags = flags;
+  const double at_[3] = { x, y - MINY, z };
+  for (int a = 0; a < 3; a++) { home[a] = floorTo(at_[a] / SEC); in_[a] = (float)(at_[a] - home[a] * SEC); }
+  int slot = slotOf(home[0], home[2]), deep = home[1] < 0 ? -home[1] : home[1] >= NY ? home[1] - NY + 1 : 0, cell = slot < 0 ? -1 : at(floorTo(x), floorTo(y), floorTo(z));
+  if (!deep && (cell < 0 || opaque(blockOf(cell)))) { scanAll(slots); return drawn; }
+  __builtin_memset(clearAt, 0, sizeof clearAt);
+  int head = 0;
+  if (!deep) {
+    struct Stop *p = meet(cell >> 12, 0, 0, 0);
+    head = 1;
+    p->low = wasm_f32x4_splat(0); p->high = wasm_f32x4_splat(1);
+    show(p);
+    if (flags & EXACT) leave(p, exitsFrom(cell));
+    else { u8 out[8]; for (int o = 0; o < 8; o++) out[o] = exits(sight[p->sec], o, 7); leave(p, out); }   // 刚改过、还没重建好：画面上还是旧的，按旧的连通关系来
+  }
+  for (int ring = 0;; ring++) {
+    if (deep && ring <= GRID * 2) enter(ring, home[1] < 0 ? 0 : NY - 1, home[1] < 0 ? deep : -deep);
+    int end = stopCount;
+    if (head == end && (!deep || ring > GRID * 2)) break;
+    for (; head < end; head++) visit(head);
+  }
+  looks[0] = stopCount;
+  return drawn;
 }
 // i = 槽位 * 24 + 第几段
 // 砂岩那个编号的状态 -> 着色器里的编号；蘑菇块每一面看是盖着皮还是露着里面
@@ -1828,9 +2038,14 @@ static inline int cubeLook(int e, int f) {
   static const u8 LOOK[12] = { SANDSTONE, 17, 18, 19, 2, 4, 17, 18, 19, 20, 103, 17 };
   return e < 12 ? LOOK[e] : e >> f & 1 ? 24 : 20 + (e >> 6);
 }
-int EXPORT(build_section)(int i) {
+static int groupCount[12];   // 实心的 +X -X +Y -Y +Z -Z，再是镂空的六个朝向，各有几个面
+int EXPORT(group_ptr)(void) { return (int)groupCount; }
+// 返回一共几个面，顶点在 packed 里，同一组的挨在一起
+SIMD int EXPORT(build_section)(int i) {
+  static u8 groupOf[SEC * SEC * SEC * 6];
   dirty[i] = CLEAN;
   trace(i);
+  __builtin_memset(groupCount, 0, sizeof groupCount);
   if (blockPage[i] == noLight || buried(i / NY, i % NY)) return 0;
   int s = i / NY, y0 = i % NY * SEC + MINY, x0 = slotX[s] * 16, z0 = slotZ[s] * 16, n = 0;
   float ox = (float)(((slotX[s] % PERIOD + PERIOD) % PERIOD) * 16), oz = (float)(((slotZ[s] % PERIOD + PERIOD) % PERIOD) * 16);
@@ -1875,14 +2090,22 @@ int EXPORT(build_section)(int i) {
         u32 fire = ((p >> 11 & 31) + (p >> 27 & 1) * 32 + (q >> 11 & 31) + (q >> 27 & 1) * 32 + 1) / 2, sky = ((p >> 18 & 63) + (q >> 18 & 63) + 1) / 2, open = ((p >> 16 & 3) + (q >> 16 & 3) + 1) / 2;
         info[to] = (info[to] & ~(31u << 11 | 1u << 27 | 63u << 18 | 3u << 16)) | (fire & 31) << 11 | (fire >> 5) << 27 | sky << 18 | open << 16;
       }
-      for (int i = 0; i < 6; i++) {
+      int group = f + ((leafy(b) && holes) || b == GLASS || b == CAGE ? 6 : 0);
+      groupOf[n >> 2] = group; groupCount[group]++;
+      for (int i = 0; i < 4; i++) {
         const u8 *c = FACES[f][ORDER[i]];
         float high = farm(b) ? c[1] * 0.9375f : !halved(b) ? c[1] : b == SLAB ? c[1] * 0.5f : 0.5f + c[1] * 0.5f;
         mesh[n++] = (struct Vertex){ ox + (float)(x - x0 + c[0]), (float)y + high, oz + (float)(z - z0 + c[2]), info[ORDER[i]] };
       }
     }
   }
-  return n;
+  int next[12], quads = n >> 2;
+  for (int g = 0, at = 0; g < 12; g++) { next[g] = at; at += groupCount[g]; }
+  for (int q = 0; q < quads; q++) {
+    const v128_t *from = (const v128_t *)&mesh[q * 4]; v128_t *to = (v128_t *)&packed[next[groupOf[q]]++ * 4];
+    to[0] = from[0]; to[1] = from[1]; to[2] = from[2]; to[3] = from[3];
+  }
+  return quads;
 }
 int EXPORT(section_count_ptr)(void) { return (int)openCells; }
 int EXPORT(visibility_ptr)(void) { return (int)sight; }
