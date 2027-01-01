@@ -972,7 +972,7 @@ struct Lux {
   scene : vec4f,     // 沙尘暴多大，在不在洞里，彩虹多亮，水面起伏多高（格）
   high  : vec4f,     // 远处高耸的积云、鱼鳞云、夜光云、极光各有多少
   glowA : vec4f,     // 极光下面的颜色，w = 1 时天上有东西要画（云或者极光）
-  glowB : vec4f,     // 极光上面的颜色
+  glowB : vec4f,     // 极光上面的颜色，w = 风有多大（0-1）
 };
 @group(1) @binding(0) var<uniform> l : Lux;
 override HAND : bool = false;   // 第一人称的手：跟着镜头走
@@ -1006,7 +1006,7 @@ fn ahead(z : f32) -> f32 { return NEAR / max(select(z, (z - 0.9) * 10.0, z >= 0.
 // ---- 把东西画进几张图 ----
 // a：颜色，材质；b：朝向，天空光，方块光；c：遮蔽，发光的强弱；d：除了镜头在动，它自己还动了几个像素
 struct Sheet { @location(0) a : vec4f, @location(1) b : vec4f, @location(2) c : vec2f, @location(3) d : vec2f };
-// 材质：0 普通 1 树叶 2 花草 3 整个发光 4 只有亮的地方发光 5 生物 6 铁 7 金 8 宝石 9 冰和玻璃 10 沙和雪 11 黑曜石
+// 材质：0 普通 1 树叶 2 花草 3 整个发光 4 只有亮的地方发光 5 生物 6 铁 7 金 8 宝石 9 冰和玻璃 10 沙和雪 11 黑曜石 12 木板
 fn sheet(color : vec3f, stuff : u32, n : vec3f, light : vec3f, glow : f32) -> Sheet {
   return Sheet(vec4f(color, f32(stuff) / 255.0), vec4f(fold(n), light.xy), vec2f(light.z, glow), vec2f(0.0));
 }
@@ -1034,6 +1034,7 @@ fn stuffOf(kind : u32, layer : i32) -> u32 {
   if (kind == 51u || kind == 121u) { return 9u; }
   if (kind == 9u || kind == 122u) { return 10u; }
   if (kind == 108u) { return 11u; }
+  if (layer == 15) { return 12u; }
   return 0u;
 }
 // 风：一阵一阵往前推的大浪，加上每个地方自己的小抖动
@@ -1045,7 +1046,7 @@ fn sway(p : vec3f, force : f32) -> vec3f {
   let shake = sin(q) + 0.5 * sin(q.yzx * 1.9 + 1.3);
   return force * (vec3f(0.866, -0.12, 0.5) * gust * 1.5 + 0.4 * shake);
 }
-fn windy(sky : f32) -> f32 { return sky * sky * (0.045 + 0.07 * l.wet.x); }
+fn windy(sky : f32) -> f32 { return sky * sky * (0.018 + 0.1 * l.glowB.w); }
 // 地形
 fn groundAt(p : vec3f, info : u32) -> VOut {
   var o = cubeOf(p, info);
@@ -1186,6 +1187,7 @@ fn thinAt(p : vec3f, uv : vec2f, info : u32) -> Thin {
     if (isHerb(v.layer)) { o.stuff = 2u; }
     if (v.layer == 97u || v.layer == 184u || v.layer == 75u || v.layer == 79u || v.layer == 80u || v.layer == 98u) { o.stuff = 2u; }
     if (v.layer == 63u || v.layer == 169u) { o.stuff = 4u; }
+    if (v.layer == 15u) { o.stuff = 12u; }
   }
   return o;
 }
@@ -2062,13 +2064,19 @@ fn emission(c : vec3f, stuff : u32, power : f32) -> vec3f {
   return vec3f(0.0);
 }
 struct Gloss { f0 : vec3f, rough : f32 };
-fn glossOf(stuff : u32, c : vec3f) -> Gloss {
+// bright：贴图上这一点有多亮。普通的东西也有一点点光泽，越亮的地方越光滑：木板、树叶多一些，沙子和雪里最亮的那几粒会闪
+fn glossOf(stuff : u32, c : vec3f, bright : f32) -> Gloss {
   if (stuff == 6u) { return Gloss(vec3f(0.5) * (0.5 + c), 0.28); }
   if (stuff == 7u) { return Gloss(c * 0.95, 0.24); }
   if (stuff == 8u) { return Gloss(vec3f(0.09), 0.13); }
   if (stuff == 9u) { return Gloss(vec3f(0.04), 0.08); }
   if (stuff == 11u) { return Gloss(vec3f(0.06), 0.14); }
-  return Gloss(vec3f(0.0), 1.0);
+  if (stuff == 2u || stuff == 3u || stuff == 5u) { return Gloss(vec3f(0.0), 1.0); }
+  var smooth_ = 0.33 * smoothstep(0.2, 0.6, bright);
+  if (stuff == 1u) { smooth_ = 0.5 * smoothstep(0.12, 0.5, bright); }
+  if (stuff == 10u) { smooth_ = 0.75 * ramp(0.72, 0.9, bright); }
+  if (stuff == 12u) { smooth_ = 0.5 * ramp(0.35, 0.72, bright); }
+  return Gloss(vec3f(0.02), 1.0 - smooth_);
 }
 fn mirror(f0 : vec3f, c : f32) -> vec3f { let k = 1.0 - clamp(c, 0.0, 1.0); let k2 = k * k; return f0 + (1.0 - f0) * k2 * k2 * k; }   // 越斜反射越强
 fn glint(n : vec3f, look : vec3f, rough : f32, f0 : vec3f) -> vec3f {   // 太阳的高光
@@ -2163,7 +2171,8 @@ fn nightSight(c : vec3f, sky : f32, block : f32) -> vec3f {   // 夜里眼睛分
   let up = vec3f(0.0, 1.0, 0.0);
   // 朝向稍微影响一点明暗，各个面分得清
   let side = (0.92 + 0.08 * abs(n.x)) * (0.82 + 0.18 * abs(n.y)) * select(1.0, 0.86, n.y < -0.5);
-  var gloss = glossOf(stuff, color);
+  var gloss = glossOf(stuff, color, 0.5 * (max(a.r, max(a.g, a.b)) + min(a.r, min(a.g, a.b))));
+  var slick = select(1.0, gloss.rough, stuff >= 6u && stuff != 10u && stuff != 12u);   // 够光滑、照得出东西的
   // 下雨：朝上、露天的地面是湿的，低的地方积水
   var pool = 0.0;
   if (l.wet.y > 0.01 && !hand && !nether && sky > 0.85 && stuff != 1u && stuff != 2u) {
@@ -2173,6 +2182,7 @@ fn nightSight(c : vec3f, sky : f32, block : f32) -> vec3f {   // 夜里眼睛分
     pool = damp * smoothstep(0.5, 0.6, low + 0.06 * l.wet.y);
     color *= 1.0 - 0.38 * max(damp * 0.6, pool);
     gloss = Gloss(max(gloss.f0, vec3f(0.02 * pool)), mix(gloss.rough, 0.06, pool));
+    slick = mix(slick, 0.06, pool);
   }
   var light = vec3f(0.0);
   var shine = vec3f(0.0);
@@ -2198,7 +2208,7 @@ fn nightSight(c : vec3f, sky : f32, block : f32) -> vec3f {   // 夜里眼睛分
       light += beam * cover * through * direct;
       // 照不到的地方，也有从附近弹过来的一点
       light += beam * cover * 0.036 * (1.0 - open) * sky * sky * sky * sky * nook;
-      if (gloss.rough < 0.9) { shine += beam * cover * through * open * (1.0 - l.wet.x) * glint(n, look, gloss.rough, gloss.f0); }
+      if (gloss.rough < 0.95) { shine += beam * cover * through * open * (1.0 - l.wet.x) * glint(n, look, gloss.rough, gloss.f0); }
     }
     light += around(n) * sky * sky * nook * mix(side, 1.0, 0.5) * mix(1.0, 0.75, leafy);
   } else { light += NETHER * (0.85 + 0.35 * n.y) * 2.0 * nook * side; }
@@ -2206,12 +2216,12 @@ fn nightSight(c : vec3f, sky : f32, block : f32) -> vec3f {   // 夜里眼睛分
   light += lamps * side + carried(rel, nook) * 6.0 * side * max(0.35, dot(n, look));
   light += (0.05 + 0.22 * l.more.z) * (1.0 - sky * sky) * side * nook;   // 洞里也不会全黑
   var out = color * light / PI + emission(color, stuff, c.g) + shine;
-  if (gloss.rough < 0.5 && (TIER >= 2 || pool > 0.0) && !hand) {
-    let f = mirror(gloss.f0, dot(n, look)) * (1.0 - gloss.rough * 0.9);
+  if (slick < 0.5 && (TIER >= 2 || pool > 0.0) && !hand) {
+    let f = mirror(gloss.f0, dot(n, look)) * (1.0 - slick * 0.9);
     if (lum(f) > 0.003) {
       var m = n;
       if (pool > 0.0) { m = normalize(n + vec3f(ripple(rel.xz + u.camPos.xz), 0.0).xzy * 0.05); }
-      let r = reflect(d, normalize(m + (vec3f(fract(g * 13.7), fract(g * 5.3), fract(g * 29.1)) - 0.5) * gloss.rough * 0.35));
+      let r = reflect(d, normalize(m + (vec3f(fract(g * 13.7), fract(g * 5.3), fract(g * 29.1)) - 0.5) * slick * 0.35));
       var seen = select(skyAt(normalize(vec3f(r.x, max(r.y, 0.01), r.z)), false), NETHER * 0.1, nether) * sky * sky;
       if (TIER >= 2) { let t = trace(rel + n * 0.02, r, g, 14); if (t.z > 0.0) { seen = mix(seen, past(t.xy), t.z); } }
       out = out * (1.0 - f) + seen * f;
@@ -2347,10 +2357,24 @@ struct WetCast { @builtin(position) pos : vec4f, @location(0) @interpolate(flat)
   let g = grain(v.pos.xy);
   let nether = l.wet.w > 0.5;
   if (kind == 2u) {   // 下界传送门：自己发紫光
-    let t = textureSampleLevel(fluidTex, samp, v.uv, v.layer, 0.0);
-    let c = toLinear(t.rgb);
     let rim = pow(1.0 - abs(dot(n0, d)), 2.0);
-    return vec4f(textureLoad(behind, px, 0).rgb * mix(0.55, 0.3, rim) + c * (1.2 + 4.0 * lum(c)) * 2.4 * (0.7 + rim), 1.0);
+    // 往里陷：顺着视线一层层往里看，每深一层图案挪开一点、转一个样，叠起来就有了深浅
+    let flatX = abs(n0.x) > 0.5;
+    let wall = vec2f(select(v.world.x, v.world.z, flatX), -v.world.y);
+    let slide = vec2f(select(d.x, d.z, flatX), -d.y) / max(abs(dot(n0, d)), 0.18);
+    let layers = select(14, 8, TIER < 2);
+    var c = vec3f(0.0); var left = 1.0;
+    for (var i = 0; i < layers; i++) {
+      let k = (f32(i) + g) / f32(layers);
+      let t = toLinear(textureSampleLevel(fluidTex, samp, fract(wall + slide * k * k * 0.55), v.layer, 0.0).rgb);
+      let thick = smoothstep(0.05, 0.42, lum(t) * 1.6 + max(t.r, t.b) * 0.35);
+      c += left * t * (0.25 + 2.4 * thick * thick) * (1.0 - 0.8 * k);
+      left *= 1.0 - 0.3 * thick;
+    }
+    c *= 8.0 / f32(layers);
+    let gap = select(9.0, (ahead(back) - ahead(v.pos.z)) * length(lookOut(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0))), back > 0.0);
+    let edge = pow(clamp(1.0 - 1.6 * gap, 0.0, 1.0), 3.0);   // 挨着门框的地方亮一圈
+    return vec4f(textureLoad(behind, px, 0).rgb * mix(0.5, 0.28, rim) * (0.3 + 0.7 * left) + c * 1.05 * (0.8 + 0.5 * rim + 1.2 * edge), 1.0);
   }
   let under = u.fog.w > 0.5 && u.fog.w < 1.5;
   let sky = v.light.x; let block = v.light.y;
@@ -2755,7 +2779,10 @@ fn film(x : vec3f) -> vec3f {
 @fragment fn lfGrade(v : Sky) -> @location(0) vec4f {
   let uv = v.ndc * vec2f(0.5, -0.5) + 0.5;
   var c = textureLoad(nowTex, vec2i(v.pos.xy), 0).rgb;
-  c = mix(c, textureSampleLevel(glowTex, fine, uv, 0.0).rgb * 0.42, 0.12);
+  // 下雨、起雾、沙尘暴的时候，空气里的水珠和沙子把光散开，光晕更大
+  let haze = l.eye.x * (1.0 - l.wet.w) * (0.42 * l.wet.x + 0.16 * l.scene.x + clamp((l.more.y * l.hue.w - 0.0012) * 60.0, 0.0, 0.22) * (1.0 - l.wet.x));
+  let halo = textureSampleLevel(glowTex, fine, uv, 0.0).rgb * 0.42;
+  c = mix(c, halo, 0.12) + max(halo - c, vec3f(0.0)) * haze;
   c *= pow(16.0 * uv.x * uv.y * (1.0 - uv.x) * (1.0 - uv.y), 0.08);
   c *= l.box.w;
   c = film(max(c, vec3f(0.00001)));
@@ -3156,9 +3183,9 @@ async function main() {
   // ==================== 光影 ====================
   // 只记两样：开没开、哪一档。第一次打开时才编译，编译好之前照常画原来的画面
   const LUX_KEY = "voxel-dig-shaders", LUX_TIERS = ["低", "中", "高", "极致"];
-  // 每一档：阴影图多大、阴影多远、云图多大、花草的影子画到多远、要不要画生物的影子
+  // 每一档：阴影图多大、阴影多远、云图多大、花草的影子画到多远、阳光照进水里要不要算深浅
   // scale：低档先用小一圈的画面算，再拼成整张
-  const LUX_SIZES = [{ shade: 1024, far: 80, dome: 320, herbs: 0, scale: 0.75 }, { shade: 2048, far: 112, dome: 448, herbs: 32, scale: 1 }, { shade: 2048, far: 128, dome: 640, herbs: 48, mobs: true, scale: 1 }, { shade: 2560, far: 144, dome: 768, herbs: 64, mobs: true, scale: 1 }];
+  const LUX_SIZES = [{ shade: 1024, far: 80, dome: 320, herbs: 0, scale: 0.75 }, { shade: 2048, far: 112, dome: 448, herbs: 32, scale: 1 }, { shade: 2048, far: 128, dome: 640, herbs: 48, pool: true, scale: 1 }, { shade: 2560, far: 144, dome: 768, herbs: 64, pool: true, scale: 1 }];
   // trying：第一次用某一档，还不知道这台设备行不行。画好几十帧以前就没了的话，下次打开先关着，免得一进来又卡死
   const luxWant = { on: 0, tier: 2 }, luxFine = new Set();
   let luxTrying = false;
@@ -12174,15 +12201,13 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     step("castSolid", "lvGroundCast", null, null, { ...cast, buffers: cubeLayout });
     step("castHoles", "lvGroundCast", "lfHolesCast", [], { ...cast, buffers: cubeLayout });
     if (size.herbs) step("castHerb", "lvHerbCast", "lfThinCast", [], { ...cast, buffers: plainLayout });
-    if (size.mobs) {
-      step("castThin", "lvThinCast", "lfThinCast", [], { ...cast, buffers: plainLayout });
-      step("castBody", "lvBodyCast", null, null, { ...cast, buffers: cubeLayout });
-      step("castLump", "lvLumpCast", null, null, { ...cast, buffers: lumpLayout });
-      step("castItem", "lvItemCast", "lfThinCast", [], { ...cast, buffers: itemLayout });
-      step("castBox", "lvBoxCast", "lfMobCast", [], { ...cast, buffers: boxLayout });
-      step("castMob", "lvThinCast", "lfMobCast", [], { ...cast, buffers: plainLayout });
-      step("castWater", "lvWaterCast", "lfWaterCast", [], { ...cast, buffers: plainLayout });
-    }
+    step("castThin", "lvThinCast", "lfThinCast", [], { ...cast, buffers: plainLayout });
+    step("castBody", "lvBodyCast", null, null, { ...cast, buffers: cubeLayout });
+    step("castLump", "lvLumpCast", null, null, { ...cast, buffers: lumpLayout });
+    step("castItem", "lvItemCast", "lfThinCast", [], { ...cast, buffers: itemLayout });
+    step("castBox", "lvBoxCast", "lfMobCast", [], { ...cast, buffers: boxLayout });
+    step("castMob", "lvThinCast", "lfMobCast", [], { ...cast, buffers: plainLayout });
+    if (size.pool) step("castWater", "lvWaterCast", "lfWaterCast", [], { ...cast, buffers: plainLayout });
     step("clear", "vsSky", "lfClear", [HDR]);
     step("echo", "vsSky", "lfEcho", [HDR], { one: [0, 1, 4] });
     step("mottle", "vsSky", "lfMottle", ["rgba8unorm"]);
@@ -12214,7 +12239,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const box = (n, format, more) => device.createTexture({ size: [n, n, n], dimension: "3d", format, usage: GPUTextureUsage.TEXTURE_BINDING | more });
     const fresh = !luxShared;
     luxShared ??= { clear: tex(256, 64, HDR), echo: tex(32, 32, HDR), mottle: tex(256, 256, "rgba8unorm"), puff: box(64, "rgba8unorm", GPUTextureUsage.STORAGE_BINDING) };
-    const keep = { sky: tex(160, 100, HDR), lamp: tex(16, 1, HDR), still: [0, 1].map(() => tex(size.shade, size.shade, "depth24plus", USE | GPUTextureUsage.COPY_SRC)), pools: [0, 1].map(() => tex(size.mobs ? 1024 : 1, size.mobs ? 1024 : 1, "depth24plus")), mixed: size.mobs ? tex(size.shade, size.shade, "depth24plus", USE | GPUTextureUsage.COPY_DST) : null, domes: [0, 1, 2].map(() => tex(size.dome, size.dome, HDR)), flood: box(1, HDR, GPUTextureUsage.COPY_DST) };
+    const keep = { sky: tex(160, 100, HDR), lamp: tex(16, 1, HDR), still: [0, 1].map(() => tex(size.shade, size.shade, "depth24plus", USE | GPUTextureUsage.COPY_SRC)), pools: [0, 1].map(() => tex(size.pool ? 1024 : 1, size.pool ? 1024 : 1, "depth24plus")), mixed: tex(size.shade, size.shade, "depth24plus", USE | GPUTextureUsage.COPY_DST), domes: [0, 1, 2].map(() => tex(size.dome, size.dome, HDR)), flood: box(1, HDR, GPUTextureUsage.COPY_DST) };
     const views = Object.fromEntries(Object.entries({ ...luxShared, ...keep }).filter(([, t]) => t).map(([k, t]) => [k, Array.isArray(t) ? t.map(t => t.createView()) : t.createView()]));
     views.shade = views.still[0]; views.wet = views.pools[0];
     const fine = device.createSampler({ magFilter: "linear", minFilter: "linear" }), wrap = device.createSampler({ magFilter: "linear", minFilter: "linear", addressModeU: "repeat", addressModeV: "repeat", addressModeW: "repeat" }), cmp = device.createSampler({ magFilter: "linear", minFilter: "linear", compare: "less-equal" });
@@ -12421,7 +12446,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
     if (o.size.herbs) { luxUse(o, pass, "castHerb"); for (const s of sections) if (s.wet.plants && s.wet.buf && s.castFar < o.size.herbs + 12) { pass.setVertexBuffer(0, s.wet.buf); pass.draw(s.wet.plants, 1, s.wet.lava + s.wet.water * 4); } }
     pass.end();
-    if (o.size.mobs) {
+    if (o.size.pool) {
       pass = luxPass(enc, [], { view: v.pools[b.i], depthClearValue: 1, depthLoadOp: load, depthStoreOp: "store" });
       luxUse(o, pass, "castWater");
       for (const s of sections) if (s.wet.water && s.wet.buf && s.wet.indexBuf) { pass.setVertexBuffer(0, s.wet.buf); pass.setIndexBuffer(s.wet.indexBuf, s.wet.indexType); pass.drawIndexed(s.wet.water * 6, 1, 0, s.wet.lava); }
@@ -12472,21 +12497,21 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   // 月相 0-7 有多亮：满月、亏凸月……
   const MOON_BRIGHT = [1, 0.86, 0.62, 0.38, 0.22, 0.38, 0.62, 0.86];
-  // 每种群系远处的空气偏什么颜色，薄雾是平常的几倍；后面三个是沙漠、雪地、海各占多少
-  const PLAIN_AIR = [0.33, 0.68, 1, 1, 0, 0, 0], LAND_AIR = { [DESERT]: [0.68, 0.81, 0.98, 0.7, 1, 0, 0], [SAVANNA]: [0.62, 0.79, 0.98, 0.8, 0, 0, 0], [TAIGA]: [0.3, 0.84, 0.98, 1.3, 0, 0, 0], [SWAMP]: [0.66, 1, 0.86, 2.4, 0, 0, 0], [HILLS]: [0.42, 0.72, 1, 0.9, 0, 0, 0],
-    [SNOWY_PLAINS]: [0.52, 0.81, 1, 1.15, 0, 1, 0], [SNOWY_TAIGA]: [0.46, 0.83, 1, 1.3, 0, 1, 0], [FROZEN_RIVER]: [0.52, 0.81, 1, 1.15, 0, 1, 0], 10: [0.33, 0.7, 1, 1.1, 0, 0, 1] };
+  // 每种群系远处的空气偏什么颜色，薄雾是平常的几倍；后面四个是沙漠、雪地、海各占多少，云比平常多还是少
+  const PLAIN_AIR = [0.33, 0.68, 1, 1, 0, 0, 0, 0], LAND_AIR = { [DESERT]: [0.68, 0.81, 0.98, 0.7, 1, 0, 0, -0.13], [SAVANNA]: [0.62, 0.79, 0.98, 0.8, 0, 0, 0, -0.06], [TAIGA]: [0.3, 0.84, 0.98, 1.3, 0, 0, 0, 0.02], [SWAMP]: [0.66, 1, 0.86, 2.4, 0, 0, 0, 0.07], [HILLS]: [0.42, 0.72, 1, 0.9, 0, 0, 0, 0.03],
+    [SNOWY_PLAINS]: [0.52, 0.81, 1, 1.15, 0, 1, 0, 0.02], [SNOWY_TAIGA]: [0.46, 0.83, 1, 1.3, 0, 1, 0, 0.03], [FROZEN_RIVER]: [0.52, 0.81, 1, 1.15, 0, 1, 0, 0.02], 10: [0.33, 0.7, 1, 1.1, 0, 0, 1, 0.05] };
   // 极光的几种颜色：下面、上面
   const AURORAS = [[[0.12, 1, 0.34], [0.3, 0.26, 1]], [[0.06, 0.95, 0.52], [0.1, 0.45, 1]], [[0.16, 1, 0.26], [1, 0.16, 0.42]], [[0.05, 0.86, 0.74], [0.62, 0.18, 1]]];
   // 慢慢变的那些：在什么群系、沙尘暴、彩虹、水面起伏，还有每天不一样的云和极光
   function luxScene(o, N) {
     const { cam, sun, wetness, storm, dt, days, turnOver, luck, fresh } = N, k = s => fresh ? 1 : 1 - Math.exp(-dt / s), key = (cam[0] >> 3) + "," + (cam[2] >> 3) + "," + dim;
     if (o.landKey !== key) {   // 周围 13 个点取平均，走到两种群系的交界时慢慢变
-      const sum = Array(7).fill(0);
+      const sum = Array(8).fill(0);
       for (let i = 0; i < 13; i++) { const r = i ? i < 5 ? 16 : 44 : 0, a = i * 0.785398 * (i < 5 ? 2 : 1), land = LAND_AIR[landAt(cam[0] + Math.cos(a) * r, cam[2] + Math.sin(a) * r)] ?? PLAIN_AIR; land.forEach((v, j) => { sum[j] += v / 13; }); }
       o.landKey = key; o.landWant = sum;
     }
-    o.land = fresh ? [...o.landWant] : o.land.map((v, i) => v + (o.landWant[i] - v) * k(5));
-    const [r, g, b, mist, desert, snow, sea] = o.land, night = Math.max(0, Math.min(1, (-sun[1] - 0.08) / 0.16)), ease = t => t * t * (3 - 2 * t);
+    o.land = fresh ? [...o.landWant] : o.land.map((v, i) => v + (o.landWant[i] - v) * k(i < 7 ? 5 : 20));   // 云变得更慢，不会走着走着满天的云一下子散开
+    const [r, g, b, mist, desert, snow, sea, cloudy] = o.land, night = Math.max(0, Math.min(1, (-sun[1] - 0.08) / 0.16)), ease = t => t * t * (3 - 2 * t);
     o.sand = fresh ? desert * wetness : o.sand + (desert * wetness - o.sand) * k(4);
     // 雨停以后一分多钟里看得到彩虹
     o.bow = fresh ? 0 : Math.max(o.bow - dt / 90, Math.min(1, o.damp * 1.5));
@@ -12494,10 +12519,14 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const show = luck(day * 1.91 + 7.7), [low, top] = AURORAS[Math.floor(luck(day * 2.63 + 3.1) * 4) & 3];
     const aurora = snow * night * (1 - wetness) * (show > 0.4 ? 0.5 + 0.5 * (show - 0.4) / 0.6 : 0), dusk = Math.max(0, Math.min(1, (-sun[1] - 0.05) / 0.07)) * (1 - Math.max(0, Math.min(1, (-sun[1] - 0.24) / 0.16)));
     const clouds = video.clouds && !dim;
+    // 风：每天不一样大，下雨和打雷时更大。草、树叶和斜着落的雨雪都跟着它
+    const blow = d => luck(d * 1.61 + 6.2);
+    o.wind = dim ? 0 : Math.min(1, 0.08 + 0.55 * (blow(day) + (blow(day + 1) - blow(day)) * ease(turnOver)) + 0.3 * wetness + 0.15 * storm);
+    o.data[92] += cloudy * (1 - wetness);
     o.data.set([r, g, b, mist,
       o.sand, Math.max(0, Math.min(1, (63 - cam[1]) / 13)) * (1 - o.eye[0]), dim ? 0 : ease(o.bow) * (1 - wetness) * Math.max(0, Math.min(1, sun[1] * 8)), (0.05 + 0.035 * sea + 0.025 * wetness + 0.02 * storm) * (0.4 + 0.6 * o.eye[0]),
       clouds ? daily(2.9, 0.1) * (1 - wetness) : 0, clouds ? daily(5.3, 0.15) : 0, clouds ? dusk * (1 - wetness) * (luck(day * 1.13 + 4.9) > 0.45 ? 1 : 0) : 0, dim ? 0 : aurora,
-      ...low, !dim && (clouds || aurora > 0.01) ? 1 : 0, ...top, 0], 136);
+      ...low, !dim && (clouds || aurora > 0.01) ? 1 : 0, ...top, o.wind], 136);
   }
   // 这一帧光影要用的数：太阳在哪、多亮、雾多浓、云多少
   function luxNumbers(o, F) {
@@ -12580,7 +12609,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (back) o.data.set(castMatrix(o, back, cam), 120);
     if (used) { o.data.set(castMatrix(o, used, cam), 48); v.wet = v.pools[used.i]; v.shade = v.still[used.i]; }
     const pasts = luxPasts(n), moved = n.playerShade || n.loose || itemPlan.length || n.boxShade || n.mob || n.flatShade;
-    if (o.size.mobs && moved && shady) v.shade = v.mixed;
+    if (moved && shady) v.shade = v.mixed;
     device.queue.writeBuffer(o.ubo, 0, o.data);
     const terrainPlan = prepareTerrain(enc, cam);
     let pass;
@@ -12762,7 +12791,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     trail("me");
     const playerCount = view && !pose.dead ? buildPlayer() : 0, boxMain = boxBatch.n, flatMain = flatLoose.n;
     // 光影：第一人称时玩家自己看不见，但影子要有。多出来的排在后面，只画进阴影图
-    const playerShade = luxRaw && lux.size.mobs && !view && !pose.dead && !spectating && pose.sleeping < 0 ? buildPlayer() : playerCount;
+    const playerShade = luxRaw && !view && !pose.dead && !spectating && pose.sleeping < 0 ? buildPlayer() : playerCount;
     const flatCount = plainUpload(flatLoose), flatHandCount = plainUpload(flatHand), mapCount = plainUpload(mapMesh);
     const boxCount = batchUpload(boxBatch), itemPlan = itemUpload(), mobCount = plainUpload(mobMesh), maskCount = plainUpload(maskMesh), signCount = plainUpload(signMesh), shadowCount = plainUpload(shadowMesh), glowCount = plainUpload(glowMesh), fireCount = plainUpload(fireMesh);
     sortWaters(cam);
@@ -17442,7 +17471,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
         if (!kind) continue;
         const h = Math.imul(Math.imul(x, x), 3121) + Math.imul(x, 45238971) ^ Math.imul(Math.imul(z, z), 418711) + Math.imul(z, 13761), dice = k => { const v = Math.sin((h % 65521) * 12.9898 + k * 78.233) * 43758.5453; return v - Math.floor(v); };
         const swing = k => Math.sqrt(-2 * Math.log(1 - dice(k) * 0.999)) * Math.cos(dice(k + 1) * Math.PI * 2);
-        rainTops.list.push({ x, z, kind, top: openTop(x, z), shift: h & 255, pace: 3 + dice(1), u: dice(2), v: dice(3), su: swing(4), sv: swing(6) });
+        const top = openTop(x, z);
+        let lean = 9;
+        if (luxRaw) for (let i = 1; i <= 3; i++) { const more = openTop(Math.floor(x + 0.5 - 0.866 * i), Math.floor(z + 0.5 - 0.5 * i)) - top; if (more > 0) lean = Math.min(lean, Math.max(0, i - 0.7) / more); }
+        rainTops.list.push({ x, z, kind, top, lean, shift: h & 255, pace: 3 + dice(1), u: dice(2), v: dice(3), su: swing(4), sv: swing(6) });
       }
     }
     const tick = (now & 131071) + t;
@@ -17453,8 +17485,9 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       const alpha = ((o.kind === 2 ? 0.8 : 1) * (1 - Math.min(1, far * far / (wide * wide))) + 0.5 * Math.min(1, far * far / (wide * wide))) * level;
       let [sky, block] = levelsAt(o.x + 0.5, Math.max(c[1], o.top) + 0.5, o.z + 0.5), u = 0, v = -((tick + o.shift) / 32 * o.pace % 32);
       if (o.kind === 2) { u = o.u + tick * 0.01 * o.su; v = o.v + tick * o.sv * 0.001 - ((now & 511) + t) / 512; sky = Math.round((sky * 3 + 15) / 4); block = Math.round((block * 3 + 15) / 4); }
-      const X = o.x + 0.5, Z = o.z + 0.5;
-      plainQuad(rainMesh, [[X - ax, low, Z - az], [X + ax, low, Z + az], [X + ax, high, Z + az], [X - ax, high, Z - az]], [[u, low * 0.25 + v], [u + 1, low * 0.25 + v], [u + 1, high * 0.25 + v], [u, high * 0.25 + v]],
+      const X = o.x + 0.5, Z = o.z + 0.5, from = Math.max(o.top, cam[1] - 4), tilt = luxRaw ? Math.min(o.lean, (0.06 + 0.34 * (lux.wind ?? 0)) * (0.75 + 0.5 * o.u) * (o.kind === 2 ? 1.5 : 1)) : 0;
+      const x0 = X - 0.866 * tilt * (low - from), z0 = Z - 0.5 * tilt * (low - from), x1 = X - 0.866 * tilt * (high - from), z1 = Z - 0.5 * tilt * (high - from);
+      plainQuad(rainMesh, [[x0 - ax, low, z0 - az], [x0 + ax, low, z0 + az], [x1 + ax, high, z1 + az], [x1 - ax, high, z1 - az]], [[u, low * 0.25 + v], [u + 1, low * 0.25 + v], [u + 1, high * 0.25 + v], [u, high * 0.25 + v]],
         ((o.kind === 2 ? 1 : 0) | sky << 8 | block << 12 | Math.round(alpha * 255) << 16) >>> 0);
     }
   }
