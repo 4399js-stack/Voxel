@@ -966,8 +966,11 @@ struct Lux {
   held  : vec4f,     // 手里的东西发的光
   more  : vec4f,     // x = 月光的强度，y = 清晨和傍晚的雾，z = 亮度设置，w = 彩色光源那一块开了没有
   box   : vec4f,     // 彩色光源那一块的中心（相对镜头），w = 曝光
+  full  : vec4f,     // 最后画面的宽高和倒数；低档里面先用小一些的画面算
+  cast_ : mat4x4f,   // 正在画的那张阴影图用的摆放（shade 是已经画好、正在用的那张）
 };
 @group(1) @binding(0) var<uniform> l : Lux;
+override HAND : bool = false;   // 第一人称的手：跟着镜头走
 
 fn lum(c : vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
 fn toLinear(c : vec3f) -> vec3f { return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045)); }
@@ -996,12 +999,26 @@ fn isHand(z : f32) -> bool { return z >= 0.9; }
 fn ahead(z : f32) -> f32 { return NEAR / max(select(z, (z - 0.9) * 10.0, z >= 0.9), 0.0000001); }
 
 // ---- 把东西画进几张图 ----
-// a：颜色，材质；b：朝向，天空光，方块光；c：遮蔽，发光的强弱
-struct Sheet { @location(0) a : vec4f, @location(1) b : vec4f, @location(2) c : vec2f };
+// a：颜色，材质；b：朝向，天空光，方块光；c：遮蔽，发光的强弱；d：除了镜头在动，它自己还动了几个像素
+struct Sheet { @location(0) a : vec4f, @location(1) b : vec4f, @location(2) c : vec2f, @location(3) d : vec2f };
 // 材质：0 普通 1 树叶 2 花草 3 整个发光 4 只有亮的地方发光 5 生物 6 铁 7 金 8 宝石 9 冰和玻璃 10 沙和雪 11 黑曜石
 fn sheet(color : vec3f, stuff : u32, n : vec3f, light : vec3f, glow : f32) -> Sheet {
-  return Sheet(vec4f(color, f32(stuff) / 255.0), vec4f(fold(n), light.xy), vec2f(light.z, glow));
+  return Sheet(vec4f(color, f32(stuff) / 255.0), vec4f(fold(n), light.xy), vec2f(light.z, glow), vec2f(0.0));
 }
+// 会动的东西：上一帧画在哪里（was），和站着不动的话上一帧会在哪里（base）
+struct Trail { was : vec3f, base : vec3f };
+fn trailOf(rel : vec3f, before : vec3f) -> Trail {
+  let was = l.past * vec4f(before + l.walk.xyz, 1.0);
+  var base = l.past * vec4f(rel + l.walk.xyz, 1.0);
+  if (HAND) { base = l.still * vec4f(rel, 1.0); }
+  return Trail(was.xyw, base.xyw);
+}
+fn stirred(was : vec3f, base : vec3f) -> vec2f {
+  if (was.z < 0.01 || base.z < 0.01) { return vec2f(9999.0); }   // 上一帧还在镜头后面
+  return clamp((was.xy / was.z - base.xy / base.z) * vec2f(0.5, -0.5) * l.size.xy, vec2f(-9000.0), vec2f(9000.0));
+}
+struct Before { @location(9) a : vec4f, @location(10) b : vec4f, @location(11) c : vec4f };   // 上一帧的摆放
+fn placedBefore(m : Before, p : vec3f) -> vec3f { return nearby(vec3f(dot(m.a.xyz, p) + m.a.w, dot(m.b.xyz, p) + m.b.w, dot(m.c.xyz, p) + m.c.w)); }
 fn stuffOf(kind : u32, layer : i32) -> u32 {
   if (isLeafy(kind)) { return 1u; }
   if (kind == 219u) { return 3u; }
@@ -1039,6 +1056,20 @@ fn groundAt(p : vec3f, info : u32) -> VOut {
   return o;
 }
 // 掉落的方块、玩家和手：亮度那 9 位里改放天空光和方块光，各 4 位
+struct Moving {
+  @builtin(position) pos : vec4f,
+  @location(0) world : vec3f,
+  @location(1) @interpolate(flat) layer : i32,
+  @location(8) @interpolate(flat) kind : u32,
+  @location(3) @interpolate(flat) face : u32,
+  @location(4) @interpolate(perspective, centroid) uv : vec2f,
+  @location(2) @interpolate(perspective, centroid) tone : vec3f,
+  @location(7) grad : vec2f,
+  @location(5) @interpolate(flat) loose : u32,
+  @location(6) tint : vec3f,
+  @location(9) was : vec3f,
+  @location(10) base : vec3f,
+};
 fn looseOut(o : VOut, info : u32) -> VOut {
   var v = o;
   let both = ((info >> 18u) & 63u) | (select((info >> 11u) & 7u, (info >> 8u) & 7u, (info & 255u) == 255u) << 6u);
@@ -1046,7 +1077,16 @@ fn looseOut(o : VOut, info : u32) -> VOut {
   v.pos = l.view * vec4f(v.world - u.camPos.xyz, 1.0);
   return v;
 }
-@vertex fn lvBody(@location(0) p : vec3f, @location(1) info : u32) -> VOut { return looseOut(cubeOf(p, info), info); }
+fn moving(v : VOut, before : vec3f) -> Moving {
+  let t = trailOf(v.world - u.camPos.xyz, before);
+  return Moving(v.pos, v.world, v.layer, v.kind, v.face, v.uv, v.tone, v.grad, v.loose, v.tint, t.was, t.base);
+}
+@vertex fn lvBody(@location(0) p : vec3f, @location(1) info : u32, @location(2) before : vec3f) -> Moving { return moving(looseOut(cubeOf(p, info), info), nearby(before)); }
+fn lumpCorner(i : u32) -> vec3f {
+  var corners = array<u32, 6>(0xecdu, 0x5a0u, 0x4feu, 0x948u, 0xdecu, 0x681u);
+  var order = array<u32, 6>(0, 1, 2, 0, 2, 3);
+  return cornerOf((corners[i / 6u] >> (order[i % 6u] * 3u)) & 7u);
+}
 fn lumpAt(i : u32, m : Place, info : u32, glow : f32) -> VOut {
   var corners = array<u32, 6>(0xecdu, 0x5a0u, 0x4feu, 0x948u, 0xdecu, 0x681u);
   var order = array<u32, 6>(0, 1, 2, 0, 2, 3);
@@ -1055,7 +1095,7 @@ fn lumpAt(i : u32, m : Place, info : u32, glow : f32) -> VOut {
   let code = (info & 0xF803C0FFu) | (f << 8u) | ((both >> 6u) << 11u) | ((both & 63u) << 18u) | (1u << 24u) | (u32(k == 1u || k == 2u) << 25u) | (u32(k < 2u) << 26u);
   return looseOut(cubeOf(placed(m, cornerOf((bits >> (k * 3u)) & 7u)), code), code);
 }
-@vertex fn lvLump(@builtin(vertex_index) i : u32, m : Place, @location(3) info : u32, @location(4) glow : f32) -> VOut { return lumpAt(i, m, info, glow); }
+@vertex fn lvLump(@builtin(vertex_index) i : u32, m : Place, @location(3) info : u32, @location(4) glow : f32, b : Before) -> Moving { return moving(lumpAt(i, m, info, glow), placedBefore(b, lumpCorner(i))); }
 
 fn groundColor(v : VOut, packed : vec4f) -> vec3f {
   var base = packed.rgb;
@@ -1089,7 +1129,13 @@ fn facing(world : vec3f) -> vec3f {
   let up = select(vec3f(0.0, 1.0, 0.0), n / size, size > 0.0);
   return select(up, -up, dot(up, rel) > 0.0);
 }
-@fragment fn lfLoose(v : VOut, @builtin(front_facing) front : bool) -> Sheet {
+@fragment fn lfLoose(m : Moving, @builtin(front_facing) front : bool) -> Sheet {
+  let v = VOut(m.pos, m.world, m.layer, m.kind, m.face, m.uv, m.tone, m.grad, m.loose, m.tint);
+  var s = looseSheet(v, front);
+  s.d = stirred(m.was, m.base);
+  return s;
+}
+fn looseSheet(v : VOut, front : bool) -> Sheet {
   let n = facing(v.world);
   let ddx = dpdx(v.grad);
   let ddy = dpdy(v.grad);
@@ -1113,7 +1159,15 @@ struct Thin {
   @location(4) @interpolate(flat) look : u32,
   @location(5) @interpolate(flat) stuff : u32,
   @location(6) light : vec2f,
+  @location(7) was : vec3f,
+  @location(8) base : vec3f,
 };
+fn stir(o : Thin, before : vec3f) -> Thin {
+  var v = o;
+  let t = trailOf(o.world - u.camPos.xyz, before);
+  v.was = t.was; v.base = t.base;
+  return v;
+}
 fn isHerb(layer : u32) -> bool { return layer == 18u || layer == 64u || layer == 65u || (layer >= 46u && layer <= 49u) || layer == 76u || layer == 77u || (layer >= 130u && layer <= 137u); }
 fn thinAt(p : vec3f, uv : vec2f, info : u32) -> Thin {
   let v = plainOf(p, uv, info);
@@ -1121,7 +1175,7 @@ fn thinAt(p : vec3f, uv : vec2f, info : u32) -> Thin {
   var o : Thin;
   o.world = v.world; o.uv = v.uv; o.tint = v.tint; o.layer = v.layer; o.look = v.look;
   o.light = vec2f(f32((info >> 8u) & 15u), f32((info >> 12u) & 15u)) / 15.0;
-  o.stuff = 0u;
+  o.stuff = 0u; o.was = vec3f(0.0, 0.0, 1.0); o.base = o.was;
   if (!own) { o.stuff = select(0u, 3u, ((info >> 5u) & 3u) >= 2u || (info & 3u) >= 2u); }   // 熔岩和火
   else if (v.look == 0u) {
     if (isHerb(v.layer)) { o.stuff = 2u; }
@@ -1143,6 +1197,17 @@ fn thinSway(o : Thin) -> vec3f {
   o.pos = l.view * vec4f(o.world - u.camPos.xyz, 1.0);
   return o;
 }
+// 平面物品、生物身上零散的面、手里的东西：带着上一帧的位置
+@vertex fn lvThinMove(@location(0) p : vec3f, @location(1) uv : vec2f, @location(2) info : u32, @location(3) before : vec3f) -> Thin {
+  var o = thinAt(p, uv, info);
+  o.pos = l.view * vec4f(o.world - u.camPos.xyz, 1.0);
+  return stir(o, nearby(before));
+}
+fn boxCorner(i : u32, lo : vec4f, hi : vec4f) -> vec3f {
+  var corners = array<u32, 6>(0x225u, 0xf93u, 0x5a0u, 0x681u, 0xecdu, 0xdecu);
+  var order = array<u32, 6>(0, 1, 2, 0, 2, 3);
+  return mix(lo.xyz, hi.xyz, cornerOf((corners[i / 6u] >> (order[i % 6u] * 3u)) & 7u));
+}
 fn boxAt(i : u32, m : Place, lo : vec4f, hi : vec4f, size : vec3f, info : u32) -> Thin {
   var corners = array<u32, 6>(0x225u, 0xf93u, 0x5a0u, 0x681u, 0xecdu, 0xdecu);
   var order = array<u32, 6>(0, 1, 2, 0, 2, 3);
@@ -1153,15 +1218,15 @@ fn boxAt(i : u32, m : Place, lo : vec4f, hi : vec4f, size : vec3f, info : u32) -
   let uv = vec2f(select(rect.x, rect.z, k == 0u || k == 3u), select(rect.y, rect.w, k >= 2u)) / 64.0;
   return thinAt(placed(m, mix(lo.xyz, hi.xyz, cornerOf((bits >> (k * 3u)) & 7u))), uv, info);
 }
-@vertex fn lvBox(@builtin(vertex_index) i : u32, m : Place, @location(3) lo : vec4f, @location(4) hi : vec4f, @location(5) size : vec3f, @location(6) info : u32) -> Thin {
+@vertex fn lvBox(@builtin(vertex_index) i : u32, m : Place, @location(3) lo : vec4f, @location(4) hi : vec4f, @location(5) size : vec3f, @location(6) info : u32, b : Before) -> Thin {
   var o = boxAt(i, m, lo, hi, size, info);
   o.pos = l.view * vec4f(o.world - u.camPos.xyz, 1.0);
-  return o;
+  return stir(o, placedBefore(b, boxCorner(i, lo, hi)));
 }
-@vertex fn lvItem(m : Place, @location(3) info : u32, @location(4) p : vec3f, @location(5) uv : vec2f, @location(6) normal : vec3f) -> Thin {
+@vertex fn lvItem(m : Place, @location(3) info : u32, @location(4) p : vec3f, @location(5) uv : vec2f, @location(6) normal : vec3f, b : Before) -> Thin {
   var o = thinAt(placed(m, p), uv, info);
   o.pos = l.view * vec4f(o.world - u.camPos.xyz, 1.0);
-  return o;
+  return stir(o, placedBefore(b, p));
 }
 fn crispIn(at : vec2f, res : f32, ddx : vec2f, ddy : vec2f) -> vec2f {
   let tp = at * res;
@@ -1200,7 +1265,9 @@ fn thinSheet(v : Thin, c : vec4f, face : vec2f, n0 : vec3f) -> Sheet {
   var face = v.uv;
   if ((v.look & 24u) == 8u) { c = textureSampleLevel(mobTex, samp, v.uv, v.layer, 0.0); face = fract(v.uv * 4.0); }   // 床
   if (c.a < 0.5) { discard; }
-  return thinSheet(v, c, face, n);
+  var s = thinSheet(v, c, face, n);
+  s.d = stirred(v.was, v.base);
+  return s;
 }
 fn mobPaint(v : Thin, t : vec4f) -> vec4f {
   var c = mix(t.rgb, vec3f(1.0), f32(v.look >> 1u) / 15.0);
@@ -1212,13 +1279,17 @@ fn mobPaint(v : Thin, t : vec4f) -> vec4f {
   let t = textureSampleLevel(mobTex, samp, v.uv, v.layer, 0.0);
   if (t.a < 0.3) { discard; }
   let glow = v.light.x > 0.99 && v.light.y > 0.99;   // 眼睛、经验球这些本来就按最亮画的
-  return sheet(mobPaint(v, t).rgb, select(5u, 3u, glow), n, vec3f(v.light, 1.0), 0.35);
+  var s = sheet(mobPaint(v, t).rgb, select(5u, 3u, glow), n, vec3f(v.light, 1.0), 0.35);
+  s.d = stirred(v.was, v.base);
+  return s;
 }
 @fragment fn lfSign(v : Thin) -> Sheet {
   let n = facing(v.world);
   let t = textureSampleLevel(signTex, samp, v.uv, v.layer, 0.0);
   if (t.a < 0.1) { discard; }
-  return sheet(t.rgb, 0u, n, vec3f(v.light, 1.0), 1.0);
+  var s = sheet(t.rgb, 0u, n, vec3f(v.light, 1.0), 1.0);
+  s.d = stirred(v.was, v.base);
+  return s;
 }
 @vertex fn lvDust(@builtin(vertex_index) i : u32, @location(0) at : vec4f, @location(1) look : vec4f) -> Thin {
   var corners = array<vec2f, 6>(vec2f(-1, -1), vec2f(1, -1), vec2f(1, 1), vec2f(-1, -1), vec2f(1, 1), vec2f(-1, 1));
@@ -1238,7 +1309,9 @@ fn mobPaint(v : Thin, t : vec4f) -> vec4f {
   if (c.a < 0.5) { discard; }
   var tint = vec3f(1.0);
   if (v.layer == 26u) { tint = landTint(v.world, 1); }
-  return sheet(c.rgb * tint * 0.8, 0u, vec3f(0.0, 1.0, 0.0), vec3f(v.light, 1.0), 1.0);
+  var s = sheet(c.rgb * tint * 0.8, 0u, vec3f(0.0, 1.0, 0.0), vec3f(v.light, 1.0), 1.0);
+  s.d = vec2f(9999.0);   // 碎屑又小又快，不和前几帧叠
+  return s;
 }
 
 // ---- 从太阳那边看过去画一遍，只留下深度 ----
@@ -1248,14 +1321,22 @@ fn inShade(rel : vec3f) -> vec4f {
   let p = (l.shade * vec4f(rel, 1.0)).xyz;
   return vec4f(p.xy / squeeze(p.xy), p.z, 1.0);
 }
+fn inCast(rel : vec3f) -> vec4f {   // 地形、花草和水分几帧画进后面那张图，摆放和正在用的那张不一样
+  let p = (l.cast_ * vec4f(rel, 1.0)).xyz;
+  return vec4f(p.xy / squeeze(p.xy), p.z, 1.0);
+}
 struct Cast { @builtin(position) pos : vec4f, @location(0) uv : vec2f, @location(1) @interpolate(flat) layer : u32 };
 @vertex fn lvGroundCast(@location(0) p : vec3f, @location(1) info : u32) -> Cast {
   let o = groundAt(p, info);
-  return Cast(inShade(o.world - u.camPos.xyz), o.uv, u32(o.layer));
+  return Cast(inCast(o.world - u.camPos.xyz), o.uv, u32(o.layer));
+}
+@vertex fn lvHerbCast(@location(0) p : vec3f, @location(1) uv : vec2f, @location(2) info : u32) -> Cast {
+  let o = thinAt(p, uv, info);
+  return Cast(inCast(o.world + thinSway(o) - u.camPos.xyz), o.uv, o.layer);
 }
 @vertex fn lvThinCast(@location(0) p : vec3f, @location(1) uv : vec2f, @location(2) info : u32) -> Cast {
   let o = thinAt(p, uv, info);
-  return Cast(inShade(o.world + thinSway(o) - u.camPos.xyz), o.uv, o.layer);
+  return Cast(inShade(o.world - u.camPos.xyz), o.uv, o.layer);
 }
 @vertex fn lvBoxCast(@builtin(vertex_index) i : u32, m : Place, @location(3) lo : vec4f, @location(4) hi : vec4f, @location(5) size : vec3f, @location(6) info : u32) -> Cast {
   let o = boxAt(i, m, lo, hi, size, info);
@@ -1600,7 +1681,7 @@ fn cloudOver(c : vec3f, rel : vec3f, d : vec3f) -> vec3f {
   }
   // 黄昏和夜里，照不到的地方也要看得清
   let dusk = (l.sun.y + 0.07) / 0.14;
-  return vec4f(sum * 4.0 * PI / 48.0 * (1.15 + 0.85 * (1.0 - ramp(-0.16, 0.04, l.sun.y)) + 0.7 * exp(-dusk * dusk)), 1.0);
+  return vec4f(sum * 4.0 * PI / 48.0 * (1.3 + 0.7 * (1.0 - ramp(0.05, 0.55, l.sun.y)) + 0.35 * (1.0 - ramp(-0.16, 0.04, l.sun.y)) + 0.7 * exp(-dusk * dusk)), 1.0);
 }
 
 // ---- 噪声，打开光影时做一次 ----
@@ -2038,7 +2119,7 @@ struct Wave {
   return o;
 }
 struct WetCast { @builtin(position) pos : vec4f, @location(0) @interpolate(flat) kind : u32 };
-@vertex fn lvWaterCast(@location(0) p : vec3f, @location(1) uv : vec2f, @location(2) info : u32) -> WetCast { return WetCast(inShade(nearby(p)), info & 0x83u); }
+@vertex fn lvWaterCast(@location(0) p : vec3f, @location(1) uv : vec2f, @location(2) info : u32) -> WetCast { return WetCast(inCast(nearby(p)), info & 0x83u); }
 @fragment fn lfWaterCast(v : WetCast) { if (v.kind != 0u) { discard; } }
 @fragment fn lfWater(v : Wave, @builtin(front_facing) front : bool) -> @location(0) vec4f {
   let kind = v.kind & 3u;
@@ -2305,40 +2386,62 @@ fn airNow(y : f32) -> vec2f {   // 某个高度的空气：x 让远处发蓝的�
 // ==================== 抗锯齿、泛光、调色 ====================
 @group(2) @binding(10) var nowTex : texture_2d<f32>;
 @group(2) @binding(11) var glowTex : texture_2d<f32>;
+@group(2) @binding(12) var moveTex : texture_2d<f32>;
 fn squash(a : vec3f) -> vec3f { let c = clamp(a, vec3f(0.0), vec3f(2000.0)); return c / (1.0 + lum(c)); }   // 夹一下：万一哪个像素算坏了，不会越传越大
 fn unsquash(c : vec3f) -> vec3f { return c / max(1.0 - lum(c), 0.0005); }
 fn opp(c : vec3f) -> vec3f { return vec3f(dot(c, vec3f(0.25, 0.5, 0.25)), dot(c, vec3f(0.5, 0.0, -0.5)), dot(c, vec3f(-0.25, 0.5, -0.25))); }
 fn unopp(c : vec3f) -> vec3f { return vec3f(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
-// 每帧画面都错开不到一个像素，和前面的几帧平均起来，边缘就平滑了
+// 每帧画面都错开不到一个像素，和前面的几帧平均起来，边缘就平滑了。
+// 低档算光用的画面小一圈：每帧错开的位置不一样，几帧拼起来就能还原成大画面
 @fragment fn lfSteady(v : Sky) -> @location(0) vec4f {
-  let px = vec2i(v.pos.xy);
   let edge = vec2i(l.size.xy) - 1;
+  let uv = v.pos.xy * l.full.zw;
+  var px = vec2i(v.pos.xy);
+  let spot = (uv + l.jit.xy * vec2f(0.5, -0.5)) * l.size.xy;   // 这个像素落在小画面的哪里
+  if (TIER < 1) { px = clamp(vec2i(spot), vec2i(0), edge); }
   var best = px; var top = -1.0;
+  var mixed = vec3f(0.0); var parts = 0.0; var trust = 0.0;
   var lo = vec3f(99.0); var hi = vec3f(-99.0); var m1 = vec3f(0.0); var m2 = vec3f(0.0);
   for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
     let q = clamp(px + vec2i(x, y), vec2i(0), edge);
     let z = textureLoad(deep, q, 0);
     if (z > top) { top = z; best = q; }
-    let c = opp(squash(textureLoad(nowTex, q, 0).rgb));
+    let here = squash(textureLoad(nowTex, q, 0).rgb);
+    let c = opp(here);
     lo = min(lo, c); hi = max(hi, c); m1 += c; m2 += c * c;
+    if (TIER < 1) {   // 离得越近的那一点越可信
+      let r = (vec2f(q) + 0.5 - spot) * l.full.xy * l.size.zw;
+      let w = exp(-1.9 * dot(r, r));
+      mixed += here * w; parts += w; trust = max(trust, w);
+    }
   } }
-  let now = squash(textureLoad(nowTex, px, 0).rgb);
-  let uv = v.pos.xy * l.size.zw;
+  var now = squash(textureLoad(nowTex, px, 0).rgb);
+  if (TIER < 1) { now = mixed / parts; }
   var old = uv;
-  if (!isHand(top)) {
+  var away = 0.0;   // 上一帧里离镜头多远
+  let hand = isHand(top);
+  if (!hand) {
     let ray = lookOut((vec2f(best) + 0.5) * l.size.zw * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0) );
     let rel = select(ray * ahead(top), ray * 20000.0, top <= 0.0);
     let a = l.still * vec4f(rel, 1.0);
     let b = l.past * vec4f(rel + l.walk.xyz, 1.0);
     if (b.w > 0.0) { old += (b.xy / b.w - a.xy / a.w) * vec2f(0.5, -0.5); } else { old = vec2f(-1.0); }
+    away = b.w;
   }
-  if (any(old < vec2f(0.0)) || any(old > vec2f(1.0)) || l.walk.w < 1.5) { return vec4f(unsquash(now), 1.0); }
+  let own = textureLoad(moveTex, best, 0).xy;   // 它自己动了多少
+  old += own * l.size.zw;
+  let mover = hand || own.x != 0.0 || own.y != 0.0;
+  let mark = select(1.0, -1.0, mover) * min(ahead(top), 60000.0);   // 记下这一点多远；负的是手和会动的东西
+  if (own.x > 9000.0 || any(old < vec2f(0.0)) || any(old > vec2f(1.0)) || l.walk.w < 1.5) { return vec4f(unsquash(now), mark); }
+  // 手或生物刚刚从前面挪开：那里的旧颜色是它们的，不能用
+  let before = textureLoad(pastTex, min(vec2i(old * l.full.xy), vec2i(l.full.xy) - 1), 0).a;
+  if (!mover && before < 0.0 && -before < away * 0.96 - 0.05) { return vec4f(unsquash(now), mark); }
   // 取上一帧的颜色：三次插值，画面不会越平均越糊
-  let at = old * l.size.xy - 0.5;
+  let at = old * l.full.xy - 0.5;
   let f = fract(at); let i = floor(at) + 0.5;
   let w0 = f * (-0.5 + f * (1.0 - 0.5 * f)); let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
   let w2 = f * (0.5 + f * (2.0 - 1.5 * f)); let w3 = f * f * (-0.5 + 0.5 * f);
-  let w12 = w1 + w2; let p0 = (i - 1.0) * l.size.zw; let p3 = (i + 2.0) * l.size.zw; let p12 = (i + w2 / w12) * l.size.zw;
+  let w12 = w1 + w2; let p0 = (i - 1.0) * l.full.zw; let p3 = (i + 2.0) * l.full.zw; let p12 = (i + w2 / w12) * l.full.zw;
   var was = textureSampleLevel(pastTex, fine, vec2f(p12.x, p0.y), 0.0).rgb * (w12.x * w0.y) + textureSampleLevel(pastTex, fine, vec2f(p0.x, p12.y), 0.0).rgb * (w0.x * w12.y)
     + textureSampleLevel(pastTex, fine, p12, 0.0).rgb * (w12.x * w12.y) + textureSampleLevel(pastTex, fine, vec2f(p3.x, p12.y), 0.0).rgb * (w3.x * w12.y) + textureSampleLevel(pastTex, fine, vec2f(p12.x, p3.y), 0.0).rgb * (w12.x * w3.y);
   was = max(was / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y), vec3f(0.0));
@@ -2350,8 +2453,10 @@ fn unopp(c : vec3f) -> vec3f { return vec3f(c.x + c.y - c.z, c.x + c.z, c.x - c.
   let off = opp(squash(was)) - mid;
   let k = max(1.0, max(abs(off.x) / half_.x, max(abs(off.y) / half_.y, abs(off.z) / half_.z)));
   let held = unopp(mid + off / k);
-  let speed = length((old - uv) * l.size.xy);
-  return vec4f(unsquash(mix(held, now, clamp(0.075 + speed * 0.004, 0.075, 0.2))), 1.0);
+  let speed = length((old - uv) * l.full.xy);
+  var share = clamp(0.075 + speed * 0.004, 0.075, 0.2);
+  if (TIER < 1) { share = clamp(0.14 + speed * 0.004, 0.14, 0.28) * max(trust, 0.08); }
+  return vec4f(unsquash(mix(held, now, share)), mark);
 }
 // 泛光：一级级缩小，再一级级放大加起来
 @fragment fn lfDown(v : Sky) -> @location(0) vec4f {
@@ -2402,7 +2507,7 @@ fn film(x : vec3f) -> vec3f {
 }
 // 抗锯齿以后稍微锐化：对比已经很强的地方少锐化
 @fragment fn lfSharp(v : Sky) -> @location(0) vec4f {
-  let p = vec2i(v.pos.xy); let edge = vec2i(l.size.xy) - 1;
+  let p = vec2i(v.pos.xy); let edge = vec2i(l.full.xy) - 1;
   let e = textureLoad(nowTex, p, 0).rgb;
   let a = textureLoad(nowTex, clamp(p + vec2i(0, -1), vec2i(0), edge), 0).rgb; let b = textureLoad(nowTex, clamp(p + vec2i(-1, 0), vec2i(0), edge), 0).rgb;
   let c = textureLoad(nowTex, clamp(p + vec2i(1, 0), vec2i(0), edge), 0).rgb; let d = textureLoad(nowTex, clamp(p + vec2i(0, 1), vec2i(0), edge), 0).rgb;
@@ -2790,7 +2895,8 @@ async function main() {
   // 只记两样：开没开、哪一档。第一次打开时才编译，编译好之前照常画原来的画面
   const LUX_KEY = "voxel-dig-shaders", LUX_TIERS = ["低", "中", "高", "极致"];
   // 每一档：阴影图多大、阴影多远、云图多大、花草的影子画到多远、要不要画生物的影子
-  const LUX_SIZES = [{ shade: 1024, far: 80, dome: 320, herbs: 0 }, { shade: 2048, far: 112, dome: 448, herbs: 32 }, { shade: 2048, far: 128, dome: 640, herbs: 48, mobs: true }, { shade: 3072, far: 144, dome: 768, herbs: 64, mobs: true }];
+  // scale：低档先用小一圈的画面算，再拼成整张
+  const LUX_SIZES = [{ shade: 1024, far: 80, dome: 320, herbs: 0, scale: 0.75 }, { shade: 2048, far: 112, dome: 448, herbs: 32, scale: 1 }, { shade: 2048, far: 128, dome: 640, herbs: 48, mobs: true, scale: 1 }, { shade: 2560, far: 144, dome: 768, herbs: 64, mobs: true, scale: 1 }];
   // trying：第一次用某一档，还不知道这台设备行不行。画好几十帧以前就没了的话，下次打开先关着，免得一进来又卡死
   const luxWant = { on: 0, tier: 2 }, luxFine = new Set();
   let luxTrying = false;
@@ -2803,6 +2909,9 @@ async function main() {
     if (saved.trying) keepLux();
   } catch {}
   let lux = null, luxModule = null, luxShared = null, luxWork = 0, luxError = "", luxBusy = false;
+  // 光影开着时，记下每个会动的东西从第几个顶点开始：抗锯齿要知道它上一帧在哪里
+  let luxRaw = false;   // 光影开着：方块、手和玩家的顶点里放天空光和方块光，不放算好的亮度
+  const trails = { keys: [], marks: new Int32Array(1024), flat: new Map() };
   const sampler = device.createSampler({ addressModeU: "repeat", addressModeV: "repeat",
     magFilter: "nearest", minFilter: "nearest", mipmapFilter: "linear" });
   const smoothSampler = device.createSampler({ addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge",
@@ -3759,7 +3868,6 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   let bolts = [];   // 正在闪的闪电：{ p, seed, life, times }
   const isRaining = () => !dim && weather.rain > 0.2, isStorming = () => !dim && weather.thunder * weather.rain > 0.9;
   const daylight = { dark: 0, day: 1, shine: 1, stars: 0, tint: [1, 1, 1], dawn: 0, dawnColor: [1, 1, 1], moon: 0, turn: 0 };   // 由 setTime 更新
-  let luxRaw = false;   // 光影开着：方块、手和玩家的顶点里放天空光和方块光，不放算好的亮度
   // 与着色器里的 levelLight 相同，返回红绿蓝
   function lightOf([sky, block]) {
     const s = sky / 15, b = block / 15, mixed = 0.9 * (2 * b - 1) ** 2, base = (weather.flash > 0 && !dim && !opt.noFlash ? [1, 1, 1] : daylight.tint).map((v, i) => (dim ? NETHER_GLOW[i] : 10 / 255) + s / (4 - 3 * s) * v), fire = 1.4 * b / (4 - 3 * b);
@@ -6045,6 +6153,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     for (const m of movers.values()) {
       const [x, y, z] = m.c;
       if (!inSight(m.c, 1, cam) || !entityVisible([x + 0.5, y, z + 0.5], cam, 2, 2)) continue;
+      trail(m);
       const f = m.p + (m.t - m.p) * t, k = moverGap(m, f), off = WAYS[m.d].map(v => v * k), sticky = !!(m.b & 16);
       if (!m.src && opaqueId(m.b) || m.b === GLASS || m.b === ICE) {
         const b = m.b >= DSLAB && m.b < REPEATER ? [4, 5, SANDSTONE, 2][m.b - DSLAB >> 8] : m.b;
@@ -10816,6 +10925,13 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (m.n) { const size = m.n * m.floats * 4; fitPlain(m, size); device.queue.writeBuffer(m.buf, 0, m.data, 0, size); }
     return m.n;
   }
+  const itemPast = { n: 0, f: new Float32Array(12 * 64) };   // 光影：每个掉落的平面物品上一帧的摆放
+  function trail(key) {
+    if (!luxRaw) return;
+    const t = trails, i = t.keys.length * 4;
+    if (i + 8 > t.marks.length) { const more = new Int32Array(t.marks.length * 2); more.set(t.marks); t.marks = more; }
+    t.keys.push(recordOwner.get(key) ?? key); t.marks[i] = boxBatch.n; t.marks[i + 1] = lumpBatch.n; t.marks[i + 2] = flatLoose.n; t.marks[i + 3] = mobMesh.n;
+  }
   // 掉落的方块。asBlock：按方块的方向明暗（落沙），否则按实体的
   function lump(pose, kind, glow, asBlock = false) {
     if (kind === SLAB || isSlabs(kind)) pose = pose.scale(1, 0.5, 1);
@@ -10853,15 +10969,17 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     let list = itemGroups.get(b);
     if (!list) itemGroups.set(b, list = []);
     list.push(pose.m, (skinBits(b) | sky << 8 | block << 12) >>> 0);
+    if (luxRaw) { const key = trails.keys[trails.keys.length - 1]; let now = trails.flat.get(key); if (!now) trails.flat.set(key, now = []); (list.was ??= []).push(pasts.flat.get(key)?.[now.length] ?? pose.m); now.push(pose.m); }
   }
   function itemUpload() {
-    itemBatch.n = 0;
+    itemBatch.n = itemPast.n = 0;
     const plan = [];
     for (const [b, list] of itemGroups) {
       const m = itemMesh(b);
       if (!m.n) continue;
       plan.push([m, itemBatch.n, list.length / 2]);
-      for (let i = 0; i < list.length; i += 2) { const o = batchSlot(itemBatch); putMatrix(itemBatch.f, o, list[i]); itemBatch.u[o + 12] = list[i + 1]; }
+      for (let i = 0; i < list.length; i += 2) { const o = batchSlot(itemBatch); putMatrix(itemBatch.f, o, list[i]); itemBatch.u[o + 12] = list[i + 1];
+        if (luxRaw) { if (itemPast.f.length < (itemPast.n + 1) * 12) { const more = new Float32Array(itemPast.f.length * 2); more.set(itemPast.f); itemPast.f = more; } putMatrix(itemPast.f, itemPast.n++ * 12, list.was?.[i / 2] ?? list[i]); } }
     }
     batchUpload(itemBatch); itemGroups.clear();
     return plan;
@@ -11046,16 +11164,18 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const inSight = (p, size, cam) => far(p, cam) < Math.min(video.view * 16, size * 64 * video.entity / 100);
   function buildDrops(cam) {
     lumpBatch.n = flatLoose.n = 0;
+    if (luxRaw) { trails.keys.length = boxBatch.n = mobMesh.n = 0; trails.flat = new Map(); }
     const t = acc / TICK;
     for (const f of renderCandidates("falling",cam,renderRange(0.98))) if (inSight([f.x, f.y, f.z], 0.98, cam)) {
       const y = f.prev + (f.y - f.prev) * t;
       if (!entityVisible([f.x+0.5,y,f.z+0.5],cam,0.8,1)) continue;
-      lump(new Pose().move(f.x, y, f.z), f.b, lightAt(f.x, y + 0.98, f.z), true);
+      trail(f); lump(new Pose().move(f.x, y, f.z), f.b, lightAt(f.x, y + 0.98, f.z), true);
     }
     drawMovers(cam, t);
     for (const d of renderCandidates("drops",cam,renderRange(0.25))) if (inSight(d.p, 0.25, cam)) {
       const p = d.prev.map((v, i) => v + (d.p[i] - v) * t), old = d.age + t;
       if (!entityVisible(p,cam,0.7,0.6)) continue;
+      trail(d);
       const base = new Pose().move(p[0], p[1] + Math.sin(old / 10 + d.spin) * 0.1 + 0.1 + 0.125, p[2]).rotY(old / 20 + d.spin);
       const copies = d.n > 48 ? 5 : d.n > 32 ? 4 : d.n > 16 ? 3 : d.n > 1 ? 2 : 1, glow = lightAt(p[0], p[1] - HALF + 0.2125, p[2]);  // 与原版相同，取物品眼睛高度那一格
       if (isFlat(d.b)) {  // 平面物品：多个时前后错开
@@ -11169,9 +11289,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   function resize() {
     const dpr = Math.min(devicePixelRatio || 1, 2);
     const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
-    if (canvas.width === w && canvas.height === h && color) return;
-    canvas.width = w; canvas.height = h;
-    color?.destroy(); depth?.destroy();
+    if (canvas.width === w && canvas.height === h && !color === luxRaw) return;
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    color?.destroy(); depth?.destroy(); color = depth = null;
+    if (luxRaw) return fitMist(false);
     const make = f => device.createTexture({ size: [w, h], format: f, sampleCount: 4, usage: GPUTextureUsage.RENDER_ATTACHMENT });
     color = make(format); depth = make("depth24plus");
   }
@@ -11735,7 +11856,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   // 各个编号的东西是什么种类。第一组是到处要用的，第二组是每一步自己的输入
   const LUX_FLOAT = { texture: {} }, LUX_DEPTH = { texture: { sampleType: "depth" } };
   const LUX_ONE = [{ buffer: {} }, { sampler: {} }, { sampler: {} }, { sampler: { type: "comparison" } }, ...Array(4).fill(LUX_FLOAT), { texture: { viewDimension: "3d" } }, ...Array(3).fill(LUX_FLOAT), LUX_DEPTH, LUX_DEPTH];
-  const LUX_TWO = [...Array(3).fill(LUX_FLOAT), LUX_DEPTH, ...Array(3).fill(LUX_FLOAT), { texture: { viewDimension: "3d" } }, { texture: { viewDimension: "2d-array" } }, ...Array(3).fill(LUX_FLOAT)];
+  const LUX_TWO = [...Array(3).fill(LUX_FLOAT), LUX_DEPTH, ...Array(3).fill(LUX_FLOAT), { texture: { viewDimension: "3d" } }, { texture: { viewDimension: "2d-array" } }, ...Array(4).fill(LUX_FLOAT)];
   const ADD_OVER = { color: { srcFactor: "one", dstFactor: "src-alpha" }, alpha: { srcFactor: "zero", dstFactor: "one" } };
   async function buildLux(tier) {
     const F = GPUShaderStage.FRAGMENT, V = GPUShaderStage.VERTEX, HDR = "rgba16float", size = LUX_SIZES[tier];
@@ -11755,35 +11876,44 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const zero = { u: onlyU, born: withBorn, few, all: bgl }, pipes = {}, jobs = [];
     const constants = { TIER: tier };
     // 一步：画什么、画到哪里、要读哪些东西
-    const step = (name, vs, fs, targets, { zero: z = "u", one = [0], two = [], buffers = [], depth, cull = "none" } = {}) => {
+    const step = (name, vs, fs, targets, { zero: z = "u", one = [0], two = [], buffers = [], depth, cull = "none", extra } = {}) => {
       const o = pipes[name] = { zero: z, one, two, l1: layoutOf(LUX_ONE, one), l2: two.length ? layoutOf(LUX_TWO, two) : null, pipe: null };
       const desc = { layout: device.createPipelineLayout({ bindGroupLayouts: [zero[z], o.l1, ...(o.l2 ? [o.l2] : [])] }),
         vertex: { module: luxModule, entryPoint: vs, buffers, constants: {} }, primitive: { topology: "triangle-list", cullMode: cull } };
       if (fs) desc.fragment = { module: luxModule, entryPoint: fs, constants: {}, targets: targets.map(t => typeof t === "string" ? { format: t } : t) };
       if (depth) desc.depthStencil = { format: "depth32float", depthWriteEnabled: true, depthCompare: "greater", ...depth };
-      for (const s of [desc.vertex, desc.fragment]) if (s) s.constants = constants;
+      for (const s of [desc.vertex, desc.fragment]) if (s) s.constants = { ...constants, ...extra };
       jobs.push(device.createRenderPipelineAsync(desc).then(p => { o.pipe = p; }));
     };
-    const sheets = ["rgba8unorm", "rgba8unorm", "rg8unorm"], all = { zero: "all", depth: {} };
+    const sheets = ["rgba8unorm", "rgba8unorm", "rg8unorm", "rg16float"], all = { zero: "all", depth: {} };
     const dustLayout = [{ arrayStride: 32, stepMode: "instance", attributes: [{ shaderLocation: 0, offset: 0, format: "float32x4" }, { shaderLocation: 1, offset: 16, format: "float32x4" }] }];
     step("solid", "lvGround", "lfSolid", sheets, { ...all, buffers: cubeLayout, cull: "back" });
     step("holes", "lvGround", "lfHoles", sheets, { ...all, buffers: cubeLayout, cull: "back" });
-    step("body", "lvBody", "lfLoose", sheets, { ...all, buffers: cubeLayout, cull: "back" });
-    step("loose", "lvBody", "lfLoose", sheets, { ...all, buffers: cubeLayout });
-    step("lump", "lvLump", "lfLoose", sheets, { ...all, buffers: lumpLayout });
+    // 会动的东西多带一份上一帧的位置：零散的面每个顶点一份，成批摆放的每个一份
+    const pastSpot = loc => ({ arrayStride: 12, attributes: [{ shaderLocation: loc, offset: 0, format: "float32x3" }] });
+    const pastRows = { arrayStride: 48, stepMode: "instance", attributes: [0, 1, 2].map(i => ({ shaderLocation: 9 + i, offset: i * 16, format: "float32x4" })) };
+    const mine = { ...all, extra: { HAND: 1 } };
+    step("body", "lvBody", "lfLoose", sheets, { ...all, buffers: [...cubeLayout, pastSpot(2)], cull: "back" });
+    step("hand", "lvBody", "lfLoose", sheets, { ...mine, buffers: [...cubeLayout, pastSpot(2)] });
+    step("lump", "lvLump", "lfLoose", sheets, { ...all, buffers: [...lumpLayout, pastRows] });
     step("lava", "lvThin", "lfLava", sheets, { ...all, buffers: plainLayout });
     step("thin", "lvThin", "lfThin", sheets, { ...all, buffers: plainLayout, cull: "back" });
-    step("item", "lvItem", "lfThin", sheets, { ...all, buffers: itemLayout, cull: "back" });
-    step("box", "lvBox", "lfMob", sheets, { ...all, buffers: boxLayout });
-    step("mob", "lvThin", "lfMob", sheets, { ...all, buffers: plainLayout });
+    step("flat", "lvThinMove", "lfThin", sheets, { ...all, buffers: [...plainLayout, pastSpot(3)], cull: "back" });
+    step("handFlat", "lvThinMove", "lfThin", sheets, { ...mine, buffers: [...plainLayout, pastSpot(3)], cull: "back" });
+    step("item", "lvItem", "lfThin", sheets, { ...all, buffers: [...itemLayout, pastRows], cull: "back" });
+    step("box", "lvBox", "lfMob", sheets, { ...all, buffers: [...boxLayout, pastRows] });
+    step("mob", "lvThinMove", "lfMob", sheets, { ...all, buffers: [...plainLayout, pastSpot(3)] });
     step("sign", "lvThin", "lfSign", sheets, { zero: "all", depth: { depthWriteEnabled: false }, buffers: plainLayout, cull: "back" });
-    step("signDeep", "lvThin", "lfSign", sheets.map(format => ({ format, writeMask: 0 })), { ...all, buffers: plainLayout, cull: "back" });   // 手里的地图几层叠在一起：先画颜色，再补上深度
+    // 手里的地图几层叠在一起：先画颜色，再补上深度
+    step("map", "lvThinMove", "lfSign", sheets, { ...mine, depth: { depthWriteEnabled: false }, buffers: [...plainLayout, pastSpot(3)], cull: "back" });
+    step("mapDeep", "lvThinMove", "lfSign", sheets.map(format => ({ format, writeMask: 0 })), { ...mine, buffers: [...plainLayout, pastSpot(3)], cull: "back" });
     step("dust", "lvDust", "lfDust", sheets, { ...all, buffers: dustLayout });
     const cast = { zero: "all", depth: { format: "depth24plus", depthCompare: "less" } };
     step("castSolid", "lvGroundCast", null, null, { ...cast, buffers: cubeLayout });
     step("castHoles", "lvGroundCast", "lfHolesCast", [], { ...cast, buffers: cubeLayout });
-    if (size.herbs) step("castThin", "lvThinCast", "lfThinCast", [], { ...cast, buffers: plainLayout });
+    if (size.herbs) step("castHerb", "lvHerbCast", "lfThinCast", [], { ...cast, buffers: plainLayout });
     if (size.mobs) {
+      step("castThin", "lvThinCast", "lfThinCast", [], { ...cast, buffers: plainLayout });
       step("castBody", "lvBodyCast", null, null, { ...cast, buffers: cubeLayout });
       step("castLump", "lvLumpCast", null, null, { ...cast, buffers: lumpLayout });
       step("castItem", "lvItemCast", "lfThinCast", [], { ...cast, buffers: itemLayout });
@@ -11811,7 +11941,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     step("flame", "lvThin", "lfFlame", [{ format: HDR, blend: alphaBlend }], { zero: "few", buffers: plainLayout, depth: { depthWriteEnabled: false, depthCompare: "always" } });
     step("air", "vsSky", "lfAir", [HDR], { one: [0, 1, 2, 7, 11, 12, 13], two: [1, 3] });
     step("veil", "vsSky", "lfVeil", [{ format: HDR, blend: ADD_OVER }], { two: [3, 9] });
-    step("steady", "vsSky", "lfSteady", [HDR], { one: [0, 1], two: [3, 5, 10] });
+    step("steady", "vsSky", "lfSteady", [HDR], { one: [0, 1], two: [3, 5, 10, 12] });
     step("down", "vsSky", "lfDown", [HDR], { one: [0, 1], two: [10] });
     step("up", "vsSky", "lfUp", [{ format: HDR, blend: { color: { srcFactor: "src-alpha", dstFactor: "one" }, alpha: { srcFactor: "zero", dstFactor: "one" } } }], { one: [0, 1], two: [10] });
     step("grade", "vsSky", "lfGrade", ["rgba8unorm"], { one: [0, 1], two: [10, 11] });
@@ -11822,11 +11952,12 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const box = (n, format, more) => device.createTexture({ size: [n, n, n], dimension: "3d", format, usage: GPUTextureUsage.TEXTURE_BINDING | more });
     const fresh = !luxShared;
     luxShared ??= { clear: tex(256, 64, HDR), echo: tex(32, 32, HDR), mottle: tex(256, 256, "rgba8unorm"), puff: box(64, "rgba8unorm", GPUTextureUsage.STORAGE_BINDING) };
-    const keep = { sky: tex(160, 100, HDR), lamp: tex(16, 1, HDR), shade: tex(size.shade, size.shade, "depth24plus"), wet: tex(size.mobs ? 1024 : 1, size.mobs ? 1024 : 1, "depth24plus"), domes: [0, 1, 2].map(() => tex(size.dome, size.dome, HDR)), flood: box(1, HDR, GPUTextureUsage.COPY_DST) };
-    const views = Object.fromEntries(Object.entries({ ...luxShared, ...keep }).map(([k, t]) => [k, Array.isArray(t) ? t.map(t => t.createView()) : t.createView()]));
+    const keep = { sky: tex(160, 100, HDR), lamp: tex(16, 1, HDR), still: [0, 1].map(() => tex(size.shade, size.shade, "depth24plus", USE | GPUTextureUsage.COPY_SRC)), pools: [0, 1].map(() => tex(size.mobs ? 1024 : 1, size.mobs ? 1024 : 1, "depth24plus")), mixed: size.mobs ? tex(size.shade, size.shade, "depth24plus", USE | GPUTextureUsage.COPY_DST) : null, domes: [0, 1, 2].map(() => tex(size.dome, size.dome, HDR)), flood: box(1, HDR, GPUTextureUsage.COPY_DST) };
+    const views = Object.fromEntries(Object.entries({ ...luxShared, ...keep }).filter(([, t]) => t).map(([k, t]) => [k, Array.isArray(t) ? t.map(t => t.createView()) : t.createView()]));
+    views.shade = views.still[0]; views.wet = views.pools[0];
     const fine = device.createSampler({ magFilter: "linear", minFilter: "linear" }), wrap = device.createSampler({ magFilter: "linear", minFilter: "linear", addressModeU: "repeat", addressModeV: "repeat", addressModeW: "repeat" }), cmp = device.createSampler({ magFilter: "linear", minFilter: "linear", compare: "less-equal" });
-    const o = { tier, size, pipes, zero, keep, views, samplers: [null, fine, wrap, cmp], ubo: device.createBuffer({ size: 512, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }), data: new Float32Array(128),
-      fit: null, groups: new Map(), ids: new WeakMap(), nextId: 1, frame: 0, still: new Float32Array(16), cam: null, domeStep: 0, domeTurn: 0, domeAt: [null, null, null], domeSun: null, cast: { key: "", cap: 0, index: null, jobs: null, jobCap: 0, list: [] } };
+    const o = { tier, size, pipes, zero, keep, views, samplers: [null, fine, wrap, cmp], ubo: device.createBuffer({ size: 1024, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }), data: new Float32Array(256),
+      fit: null, groups: new Map(), ids: new WeakMap(), nextId: 1, frame: 0, still: new Float32Array(16), cam: null, domeStep: 0, domeTurn: 0, domeAt: [null, null, null], domeSun: null, front: null, back: null, pace: 16, cast: { cap: 0, index: null, jobs: null, jobCap: 0 } };
     if (tier === 3) { o.flood = buildFlood(); views.flood = o.flood.views[0]; }
     o.zeroU = device.createBindGroup({ layout: onlyU, entries: [{ binding: 0, resource: { buffer: ubo } }] });
     o.zeroBorn = device.createBindGroup({ layout: withBorn, entries: [{ binding: 0, resource: { buffer: ubo } }, { binding: 10, resource: bornTex.createView() }] });
@@ -11886,7 +12017,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (!layout) return null;
     const v = o.views, f = o.fit, past = f?.past[o.frame & 1], D = o.domeTurn;
     const pick = which === 1 ? b => b === 0 ? { buffer: o.ubo } : b < 4 ? o.samplers[b] : [v.clear, v.echo, v.sky, v.mottle, v.puff, v.domes[(D + 1) % 3], v.domes[(D + 2) % 3], v.lamp, v.shade, v.wet][b - 4]
-      : b => [f?.a, f?.b, f?.c, step.deep === "all" ? f?.deepAll : f?.deep, f?.nook, past, f?.copy, v.flood, weatherTex?.luxView ?? (weatherTex && (weatherTex.luxView = weatherTex.createView({ dimension: "2d-array" }))), f?.veil, step.input ?? f?.hdr, f?.glow[0]][b];
+      : b => [f?.a, f?.b, f?.c, step.deep === "all" ? f?.deepAll : f?.deep, f?.nook, past, f?.copy, v.flood, weatherTex?.luxView ?? (weatherTex && (weatherTex.luxView = weatherTex.createView({ dimension: "2d-array" }))), f?.veil, step.input ?? f?.hdr, f?.glow[0], f?.d][b];
     const what = list.map(pick), id = r => { const k = r.buffer ?? r; if (!o.ids.has(k)) o.ids.set(k, o.nextId++); return o.ids.get(k); };
     const key = which + ":" + list.join() + "|" + what.map(id).join();
     let g = o.groups.get(key);
@@ -11903,23 +12034,24 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const luxDraw = (o, pass, name) => { luxUse(o, pass, name); pass.draw(3); };
   function dropLux(o) {
     if (!o) return;
-    for (const t of [...Object.values(o.keep).flat(), ...(o.fit?.all ?? [])]) t.destroy();
+    for (const t of [...Object.values(o.keep).flat(), ...(o.fit?.all ?? [])]) t?.destroy();
     o.flood?.all.forEach(t => t.destroy()); o.ubo.destroy(); o.cast.index?.destroy(); o.cast.jobs?.destroy();
   }
-  // 跟画面一样大的图
+  // 跟画面一样大的图。f.w、f.h 是算光用的大小，低档比最后的画面小一圈
   function fitLuxSize(o) {
-    const w = canvas.width, h = canvas.height;
-    if (o.fit?.w === w && o.fit.h === h) return;
+    const W = canvas.width, H = canvas.height;
+    if (o.fit?.W === W && o.fit.H === H) return;
     for (const t of o.fit?.all ?? []) t.destroy();
     o.groups.clear(); o.frame = 0;
+    const w = Math.max(1, Math.round(W * o.size.scale)), h = Math.max(1, Math.round(H * o.size.scale));
     const USE = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT, all = [];
     const tex = (w, h, format, more = 0) => { const t = device.createTexture({ size: [Math.max(1, w), Math.max(1, h)], format, usage: USE | more }); all.push(t); return t; };
-    const HDR = "rgba16float", half = [Math.ceil(w / 2), Math.ceil(h / 2)], f = { w, h, all };
+    const HDR = "rgba16float", half = [Math.ceil(w / 2), Math.ceil(h / 2)], f = { w, h, W, H, all };
     f.tHdr = tex(w, h, HDR, GPUTextureUsage.COPY_SRC); f.tCopy = tex(w, h, HDR, GPUTextureUsage.COPY_DST);
     f.tDeep = tex(w, h, "depth32float", GPUTextureUsage.COPY_SRC); f.tDeepAll = tex(w, h, "depth32float", GPUTextureUsage.COPY_DST);
-    for (const [k, t] of [["a", tex(w, h, "rgba8unorm")], ["b", tex(w, h, "rgba8unorm")], ["c", tex(w, h, "rg8unorm")], ["hdr", f.tHdr], ["copy", f.tCopy], ["deep", f.tDeep], ["deepAll", f.tDeepAll], ["nook", tex(...half, "r8unorm")], ["veil", tex(...half, HDR)], ["ldr", tex(w, h, "rgba8unorm")]]) f[k] = t.createView();
-    f.past = [0, 1].map(() => tex(w, h, HDR).createView());
-    f.glow = Array.from({ length: 6 }, (_, i) => tex(w >> i + 1, h >> i + 1, HDR).createView());
+    for (const [k, t] of [["a", tex(w, h, "rgba8unorm")], ["b", tex(w, h, "rgba8unorm")], ["c", tex(w, h, "rg8unorm")], ["d", tex(w, h, "rg16float")], ["hdr", f.tHdr], ["copy", f.tCopy], ["deep", f.tDeep], ["deepAll", f.tDeepAll], ["nook", tex(...half, "r8unorm")], ["veil", tex(...half, HDR)], ["ldr", tex(W, H, "rgba8unorm")]]) f[k] = t.createView();
+    f.past = [0, 1].map(() => tex(W, H, HDR).createView());
+    f.glow = Array.from({ length: 6 }, (_, i) => tex(W >> i + 1, H >> i + 1, HDR).createView());
     o.fit = f;
   }
   // 打开、换档、关掉。新的编译好之前，照常用原来的
@@ -11943,63 +12075,138 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   const beacon = b => isTorch(b) ? [1, 0.56, 0.27, 14] : b === GLOWSTONE ? [1, 0.68, 0.36, 15] : isJack(b) ? [1, 0.52, 0.2, 15] : b === LAVA_BUCKET || b >= LAVA && b < 48 ? [1, 0.34, 0.08, 15] : b === FIRE ? [1, 0.45, 0.14, 15] : isLit(b) ? [1, 0.5, 0.2, 13]
     : b === LIT_ORE ? [1, 0.1, 0.06, 9] : b >= RED_TORCH && b < RED_TORCH_OFF ? [1, 0.12, 0.06, 7] : isPortal(b) ? [0.55, 0.16, 1, 11] : null;
   const HALTON = Array.from({ length: 16 }, (_, i) => [2, 3].map(n => { let f = 1, r = 0; for (let k = i + 1; k > 0; k = Math.floor(k / n)) { f /= n; r += f * (k % n); } return r - 0.5; }));
-  // 会挡住阳光、影子又可能落进画面里的段。slack：往外多算几格
-  function luxCasters(o, cam, light, basis, slack) {
-    const far = o.size.far + slack, cx = Math.floor(cam[0]) >> 4, cz = Math.floor(cam[2]) >> 4, n = Math.ceil(far / 16), list = [], P = planes, D = far + 14;
-    const sweep = light.map(v => -v * 260);
+  // ---- 阴影图 ----
+  // 太阳走得很慢，方块也不常变，所以地形、花草和水不用每帧都画：分几帧画进后面那张图，画完一整张再换到前面来用。
+  // 镜头周围一圈全画上，转头的时候不用重画。生物的影子每帧画在前面那张的拷贝上
+  function castRing(o, at, [axis, across]) {
+    const far = o.size.far, cx = Math.floor(at[0]) >> 4, cz = Math.floor(at[2]) >> 4, n = Math.ceil(far / 16) + 1, D = far + 14, list = [];
     for (let dz = -n; dz <= n; dz++) for (let dx = -n; dx <= n; dx++) {
       const slot = slotAt(cx + dx, cz + dz);
       if (slot < 0) continue;
       for (const s of pool[slot].live) {
         if (!s.sunny || !(s.count && s.alloc) && !s.wet.plants && !s.wet.water) continue;
-        const x = s.x - cam[0], y = s.y - cam[1], z = s.z - cam[2], mx = x + 8, my = y + 8, mz = z + 8;
-        if (Math.abs(basis[0][0] * mx + basis[0][1] * my + basis[0][2] * mz) > D || Math.abs(basis[1][0] * mx + basis[1][1] * my + basis[1][2] * mz) > D) continue;
-        let out = false;
-        for (let p = 0; p < 16 && !out; p += 4) {
-          const a = P[p], b = P[p + 1], c = P[p + 2];
-          out = a * (a > 0 ? x + 17 + slack : x - 1 - slack) + b * (b > 0 ? y + 17 + slack : y - 1 - slack) + c * (c > 0 ? z + 17 + slack : z - 1 - slack) + P[p + 3] + Math.max(0, a * sweep[0] + b * sweep[1] + c * sweep[2]) < 0;
-        }
-        if (!out) { s.castFar = Math.hypot(mx, my, mz); list.push(s); }
+        const x = s.x + 8 - at[0], y = s.y + 8 - at[1], z = s.z + 8 - at[2];
+        if (Math.abs(axis[0] * x + axis[1] * y + axis[2] * z) > D || Math.abs(across[0] * x + across[1] * y + across[2] * z) > D) continue;
+        s.castFar = Math.hypot(x, y, z); list.push(s);
       }
     }
     return list;
   }
-  // 影子只用朝着太阳的那几面。和地形一样，由显卡把要画的面合成一份索引，每块缓冲区画一次。
-  // 合的时候往外多算一圈，镜头稍微动一动还能接着用
-  let castJobs = new Uint32Array(16384), castSerial = 0;
-  function luxCastPlan(o, enc, list, cam, light, basis) {
-    const c = o.cast, mask = (light[0] > 0 ? 1 : 2) | (light[1] > 0 ? 4 : 8) | (light[2] > 0 ? 16 : 32), key = terrainRevision + "/" + mask;
-    if (c.key === key && list.every(s => s.castMark === c.mark)) return c.draws;
-    const groups = new Map(), mark = c.mark = ++castSerial;
-    for (const s of luxCasters(o, cam, light, basis, 20)) { s.castMark = mark; if (!s.count || !s.alloc) continue; const g = groups.get(s.alloc.slab); if (g) g.push(s); else groups.set(s.alloc.slab, [s]); }
-    const draws = [];
-    let out = 0, at = 0;
-    for (const [slab, entries] of groups) {
-      const d = { slab, from: [0, 0], n: [0, 0] };
-      for (let part = 0; part < 2; part++) {
-        d.from[part] = out;
-        for (const s of entries) {
-          const base = s.alloc.offset / 16;
-          for (const [start, count] of batchRanges(s, mask, part).ranges) for (let i = 0; i < count; i += BATCH_QUADS) {
-            const n = Math.min(BATCH_QUADS, count - i);
-            if (at + 4 > castJobs.length) { const more = new Uint32Array(castJobs.length * 2); more.set(castJobs); castJobs = more; }
-            castJobs[at] = base + (start + i) * 4; castJobs[at + 1] = out; castJobs[at + 2] = n; castJobs[at + 3] = 0; at += 4; out += n * 6;
-          }
-        }
-        d.n[part] = out - d.from[part];
-      }
-      draws.push(d);
+  // 这一帧画哪一份。第一次、走远了、太阳换成月亮时一次画完；平时每秒换大约九张
+  function nextCast(o, N, cam) {
+    const far = m => Math.hypot(...m.at.map((v, i) => v - cam[i])), toward = m => m.light[0] * N.light[0] + m.light[1] * N.light[1] + m.light[2] * N.light[2];
+    const now = !o.front || toward(o.front) < 0.9986 || far(o.front) > 20;
+    if (now) o.back = null;
+    if (!o.back) {
+      const at = cam.map(v => Math.round(v / 2) * 2);
+      // 低档：什么都没变就不画
+      if (!now && !o.tier && o.front.rev === terrainRevision && toward(o.front) > 0.9999985 && at.every((v, i) => v === o.front.at[i])) return;
+      const steps = now ? 1 : o.steps ?? Math.max(3, Math.min(12, Math.round(110 / o.pace))), list = castRing(o, at, N.basis), weigh = s => s.count / 12 + s.wet.water * 2 + 20;
+      const parts = Array.from({ length: steps }, () => []), share = list.reduce((n, s) => n + weigh(s), 0) / steps;
+      let sum = 0;
+      for (const s of list) { parts[Math.min(steps - 1, Math.floor(sum / share))].push(s); sum += weigh(s); }
+      o.back = { i: o.front ? 1 - o.front.i : 0, at, light: N.light, basis: N.basis, parts, draws: [], step: 0, rev: -1, mask: (N.light[0] > 0 ? 1 : 2) | (N.light[1] > 0 ? 4 : 8) | (N.light[2] > 0 ? 16 : 32) };
     }
-    c.key = key; c.draws = draws;
-    const bytes = out * 4, total = at / 4;
-    if (!out) return draws;
-    if (!regionBatchPipeline || bytes > device.limits.maxStorageBufferBindingSize || total > device.limits.maxComputeWorkgroupsPerDimension) return c.draws = [];
+  }
+  // 相对镜头的位置 -> 某张阴影图
+  function castMatrix(o, m, cam) {
+    const D = o.size.far, off = cam.map((v, i) => v - m.at[i]), dot = p => p[0] * off[0] + p[1] * off[1] + p[2] * off[2], [axis, across] = m.basis;
+    return [0, 1, 2].flatMap(i => [axis[i] / D, across[i] / D, -m.light[i] / 768, 0]).concat(dot(axis) / D, dot(across) / D, 0.5 - dot(m.light) / 768, 1);
+  }
+  // 影子只用朝着太阳的那几面。和地形一样，由显卡把要画的面合成一份索引，每块缓冲区画一次。中途方块变了，还没画的那几份重新合
+  let castJobs = new Uint32Array(16384);
+  function planCast(o, enc, b) {
+    const c = o.cast;
+    let out = 0, at = 0;
+    for (let p = b.step; p < b.parts.length; p++) {
+      const groups = new Map(), draws = b.draws[p] = [];
+      for (const s of b.parts[p]) { if (!s.count || !s.alloc) continue; const g = groups.get(s.alloc.slab); if (g) g.push(s); else groups.set(s.alloc.slab, [s]); }
+      for (const [slab, entries] of groups) {
+        const d = { slab, from: [0, 0], n: [0, 0] };
+        for (let part = 0; part < 2; part++) {
+          d.from[part] = out;
+          for (const s of entries) {
+            const base = s.alloc.offset / 16;
+            for (const [start, count] of batchRanges(s, b.mask, part).ranges) for (let i = 0; i < count; i += BATCH_QUADS) {
+              const n = Math.min(BATCH_QUADS, count - i);
+              if (at + 4 > castJobs.length) { const more = new Uint32Array(castJobs.length * 2); more.set(castJobs); castJobs = more; }
+              castJobs[at] = base + (start + i) * 4; castJobs[at + 1] = out; castJobs[at + 2] = n; castJobs[at + 3] = 0; at += 4; out += n * 6;
+            }
+          }
+          d.n[part] = out - d.from[part];
+        }
+        draws.push(d);
+      }
+    }
+    b.rev = terrainRevision;
+    if (!out) return;
+    const bytes = out * 4, total = at / 4, most = device.limits.maxComputeWorkgroupsPerDimension;
+    if (!regionBatchPipeline || bytes > device.limits.maxStorageBufferBindingSize) { for (let p = b.step; p < b.parts.length; p++) b.draws[p] = []; return; }
     if (c.cap < bytes) { c.index?.destroy(); c.cap = Math.min(device.limits.maxStorageBufferBindingSize, Math.ceil(bytes * 1.3 / 65536) * 65536); c.index = device.createBuffer({ size: c.cap, usage: GPUBufferUsage.INDEX | GPUBufferUsage.STORAGE }); c.group = null; }
     if (c.jobCap < at * 4) { c.jobs?.destroy(); c.jobCap = Math.ceil(at * 5.2 / 4096) * 4096; c.jobs = device.createBuffer({ size: c.jobCap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }); c.group = null; }
     c.group ??= device.createBindGroup({ layout: regionBatchPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: c.jobs } }, { binding: 1, resource: { buffer: c.index } }] });
     device.queue.writeBuffer(c.jobs, 0, castJobs, 0, at);
-    const pass = enc.beginComputePass(); pass.setPipeline(regionBatchPipeline); pass.setBindGroup(0, c.group); pass.dispatchWorkgroups(total); pass.end();
-    return draws;
+    const pass = enc.beginComputePass(); pass.setPipeline(regionBatchPipeline); pass.setBindGroup(0, c.group); pass.dispatchWorkgroups(Math.min(total, most)); pass.end();
+  }
+  function drawCast(o, enc) {
+    const b = o.back, v = o.views;
+    if (b.rev !== terrainRevision) planCast(o, enc, b);
+    const load = b.step ? "load" : "clear", to = b.step + 1, sections = b.parts[b.step];
+    let pass = luxPass(enc, [], { view: v.still[b.i], depthClearValue: 1, depthLoadOp: load, depthStoreOp: "store" });
+    for (let part = 0; part < 2; part++) {
+      luxUse(o, pass, part ? "castHoles" : "castSolid");
+      for (const d of b.draws[b.step]) if (d.n[part]) { pass.setVertexBuffer(0, d.slab.buf); pass.setIndexBuffer(o.cast.index, "uint32"); pass.drawIndexed(d.n[part], 1, d.from[part], 0); }
+    }
+    if (o.size.herbs) { luxUse(o, pass, "castHerb"); for (const s of sections) if (s.wet.plants && s.wet.buf && s.castFar < o.size.herbs + 12) { pass.setVertexBuffer(0, s.wet.buf); pass.draw(s.wet.plants, 1, s.wet.lava + s.wet.water * 4); } }
+    pass.end();
+    if (o.size.mobs) {
+      pass = luxPass(enc, [], { view: v.pools[b.i], depthClearValue: 1, depthLoadOp: load, depthStoreOp: "store" });
+      luxUse(o, pass, "castWater");
+      for (const s of sections) if (s.wet.water && s.wet.buf && s.wet.indexBuf) { pass.setVertexBuffer(0, s.wet.buf); pass.setIndexBuffer(s.wet.indexBuf, s.wet.indexType); pass.drawIndexed(s.wet.water * 6, 1, 0, s.wet.lava); }
+      pass.end();
+    }
+    if ((b.step = to) === b.parts.length) { o.front = { i: b.i, at: b.at, light: b.light, basis: b.basis, rev: b.rev }; o.back = null; }
+  }
+  // ---- 会动的东西上一帧在哪里 ----
+  // 画每个生物、掉落物之前记一下（trail），画完按东西找到上一帧的那一段，把当时的位置排成和这一帧一样的顺序交给显卡。
+  // 找不到的（刚出现的）就当没动
+  const pasts = { was: new Map(), wasMarks: new Int32Array(0), store: {}, flat: new Map() };
+  function pastUpload(name, data, length) {
+    const s = pasts.store[name];
+    if (length) { fitPlain(s, length * 4); device.queue.writeBuffer(s.buf, 0, data, 0, length); }
+    return s.buf;
+  }
+  const pastStore = (name, size) => {
+    const s = pasts.store[name] ??= { buf: null, cap: 0, old: new Float32Array(0), now: new Float32Array(0), past: new Float32Array(0), n: 0 };
+    if (s.now.length < size) { const room = Math.ceil(size * 1.5) + 64, old = s.old; s.now = new Float32Array(room); s.past = new Float32Array(room); s.old = new Float32Array(room); s.old.set(old); }
+    return s;
+  };
+  function luxPasts(n) {
+    const count = trails.keys.length, marks = trails.marks, out = {};
+    [boxBatch, lumpBatch, flatLoose, mobMesh].forEach((m, b) => { marks[count * 4 + b] = m.n; });
+    [["box", boxBatch, 24, 12], ["lump", lumpBatch, 14, 12], ["flat", flatLoose, 6, 3], ["mob", mobMesh, 6, 3]].forEach(([name, m, stride, keep], b) => {
+      const s = pastStore(name, m.n * keep), f = m.f;
+      for (let i = 0, a = 0, q = 0; i < m.n; i++, a += stride) for (let k = 0; k < keep; k++) s.now[q++] = f[a + k];
+      s.past.set(s.now.subarray(0, m.n * keep));
+      for (let i = 0; i < count; i++) {
+        const j = pasts.was.get(trails.keys[i]), a = marks[i * 4 + b], size = marks[i * 4 + 4 + b] - a;
+        if (j === undefined || size <= 0) continue;
+        const from = pasts.wasMarks[j * 4 + b];
+        if (pasts.wasMarks[j * 4 + 4 + b] - from === size) s.past.set(s.old.subarray(from * keep, (from + size) * keep), a * keep);
+      }
+      out[name] = pastUpload(name, s.past, m.n * keep);
+      [s.old, s.now] = [s.now, s.old];
+    });
+    // 手和玩家自己：整个是一段
+    for (const [name, m, stride, used] of [["hand", handMesh, 4, n.hand], ["body", playerMesh, 4, n.player], ["handFlat", flatHand, 6, n.flatHand], ["map", mapMesh, 6, n.map]]) {
+      const s = pastStore(name, used * 3), f = m.f;
+      for (let i = 0, q = 0; i < used; i++) for (let k = 0; k < 3; k++) s.now[q++] = f[i * stride + k];
+      out[name] = pastUpload(name, s.n === used ? s.old : s.now, used * 3);
+      s.n = used; [s.old, s.now] = [s.now, s.old];
+    }
+    out.item = itemPast.n ? pastUpload("item", itemPast.f, itemPast.n * 12) : null;
+    pasts.was = new Map(trails.keys.map((k, i) => [k, i])); pasts.wasMarks = marks.slice(0, count * 4 + 4); pasts.flat = trails.flat;
+    return out;
   }
   // 月相 0-7 有多亮：满月、亏凸月……
   const MOON_BRIGHT = [1, 0.86, 0.62, 0.38, 0.22, 0.38, 0.62, 0.86];
@@ -12013,8 +12220,6 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const still = view(0, 0), moved = o.cam ? cam.map((v, i) => v - o.cam[i]) : [0, 0, 0], far = Math.hypot(...moved) > 30;
     if (far) o.frame = 0;
     d.set(view(jx, jy), 0); d.set(still, 16); d.set(o.cam && !far ? o.still : still, 32);
-    const D = o.size.far, snap = cam.map(v => v - Math.round(v / 2) * 2), dot = (p, q) => p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
-    d.set([0, 1, 2].flatMap(i => [axis[i] / D, across[i] / D, -light[i] / 768, 0]).concat(dot(axis, snap) / D, dot(across, snap) / D, 0.5 - dot(light, snap) / 768, 1), 48);
     const wetness = dim ? 0 : weather.wasRain + (weather.rain - weather.wasRain) * part, bump = (x, at, wide) => Math.exp(-(((x - at) / wide) ** 2)), level = levelsAt(...cam).map(v => v / 15), early = sun[0] > 0;
     const flash = !dim && weather.flash > 0 && !opt.noFlash ? 0.35 : 0;
     const soak = fallAt(...cam) === 1 ? wetness : 0;   // 沙漠里不下雨，雪原下的是雪，地面都不会湿
@@ -12024,7 +12229,9 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     d.set([...light, bySun ? 1 : 0], 68);
     d.set([...moved, o.frame], 72);
     d.set([w, h, 1 / w, 1 / h], 76);
-    d.set([jx, jy, o.size.shade, D], 80);
+    d.set([jx, jy, o.size.shade, o.size.far], 80);
+    d.set([o.fit.W, o.fit.H, 1 / o.fit.W, 1 / o.fit.H], 116);
+    const clockNow = performance.now(); o.pace += (Math.min(200, clockNow - (o.clockWas ?? clockNow - 16)) - o.pace) * 0.1; o.clockWas = clockNow;
     d.set([wetness, o.damp, flash, dim ? 1 : 0], 84);
     d.set([...o.eye, cam[1] - 63, MOON_BRIGHT[daylight.moon & 7]], 88);
     // 云：每天多少不一样，下雨时布满
@@ -12075,6 +12282,14 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const now = [cam[0] + o.data[93], cam[1], cam[2] + o.data[94]], off = i => { const at = o.domeAt[i]; return at ? now.map((c, k) => c - at[k]) : [0, 0, 0]; }, mixed = o.domeFresh ? 1 : Math.min(1, (o.domeStep + 1) / 16);
     o.data.set([...off((o.domeTurn + 1) % 3), mixed, ...off((o.domeTurn + 2) % 3), Math.max(0, Math.min(1, (cam[1] - MINY) / 32)) ** 2], 96);
     if (o.flood) { o.data.set(luxFlood(o, enc, cam), 112); o.data[111] = 1; }
+    // 这一帧要画哪一份影子，画完以后用哪一张
+    const shady = !nether && N.light[1] > 0;
+    if (shady) nextCast(o, N, cam);
+    const back = shady ? o.back : null, used = back && back.step + 1 === back.parts.length ? back : o.front;
+    if (back) o.data.set(castMatrix(o, back, cam), 120);
+    if (used) { o.data.set(castMatrix(o, used, cam), 48); v.wet = v.pools[used.i]; v.shade = v.still[used.i]; }
+    const pasts = luxPasts(n), moved = n.playerShade || n.loose || itemPlan.length || n.boxShade || n.mob || n.flatShade;
+    if (o.size.mobs && moved && shady) v.shade = v.mixed;
     device.queue.writeBuffer(o.ubo, 0, o.data);
     const terrainPlan = prepareTerrain(enc, cam);
     let pass;
@@ -12082,47 +12297,35 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     full("sky", [v.sky]); full("lamp", [v.lamp]);
     luxDome(o, enc, N, cam);
     // ---- 阴影 ----
-    if (!nether && (N.light[1] > 0.0)) {
-      const list = luxCasters(o, cam, N.light, N.basis, 0), draws = luxCastPlan(o, enc, list, cam, N.light, N.basis);
-      pass = luxPass(enc, [], { view: v.shade, depthClearValue: 1, depthLoadOp: "clear", depthStoreOp: "store" });
-      for (let part = 0; part < 2; part++) {
-        luxUse(o, pass, part ? "castHoles" : "castSolid");
-        for (const d of draws) if (d.n[part]) { pass.setVertexBuffer(0, d.slab.buf); pass.setIndexBuffer(o.cast.index, "uint32"); pass.drawIndexed(d.n[part], 1, d.from[part], 0); }
-      }
-      if (o.size.herbs) { luxUse(o, pass, "castThin"); for (const s of list) if (s.wet.plants && s.castFar < o.size.herbs + 12) { pass.setVertexBuffer(0, s.wet.buf); pass.draw(s.wet.plants, 1, s.wet.lava + s.wet.water * 4); } }
-      if (o.size.mobs) {
-        if (n.playerShade) { luxUse(o, pass, "castBody"); pass.setVertexBuffer(0, playerBuf); pass.draw(n.playerShade); }
-        if (n.loose) { luxUse(o, pass, "castLump"); pass.setVertexBuffer(0, lumpBatch.buf); pass.draw(36, n.loose); }
-        if (itemPlan.length) { luxUse(o, pass, "castItem"); pass.setVertexBuffer(0, itemBatch.buf); for (const [m, first, k] of itemPlan) { pass.setVertexBuffer(1, m.buf); pass.draw(m.n, k, 0, first); } }
-        if (n.boxShade) { luxUse(o, pass, "castBox"); pass.setVertexBuffer(0, boxBatch.buf); pass.draw(36, n.boxShade); }
-        if (n.mob) { luxUse(o, pass, "castMob"); pass.setVertexBuffer(0, mobMesh.buf); pass.draw(n.mob); }
-        if (n.flatShade) { luxUse(o, pass, "castThin"); pass.setVertexBuffer(0, flatLoose.buf); pass.draw(n.flatShade); }
-      }
+    if (back) drawCast(o, enc);
+    if (v.shade === v.mixed && used) {
+      enc.copyTextureToTexture({ texture: o.keep.still[used.i] }, { texture: o.keep.mixed }, [o.size.shade, o.size.shade]);
+      pass = luxPass(enc, [], { view: v.mixed, depthLoadOp: "load", depthStoreOp: "store" });
+      if (n.playerShade) { luxUse(o, pass, "castBody"); pass.setVertexBuffer(0, playerBuf); pass.draw(n.playerShade); }
+      if (n.loose) { luxUse(o, pass, "castLump"); pass.setVertexBuffer(0, lumpBatch.buf); pass.draw(36, n.loose); }
+      if (itemPlan.length) { luxUse(o, pass, "castItem"); pass.setVertexBuffer(0, itemBatch.buf); for (const [m, first, k] of itemPlan) { pass.setVertexBuffer(1, m.buf); pass.draw(m.n, k, 0, first); } }
+      if (n.boxShade) { luxUse(o, pass, "castBox"); pass.setVertexBuffer(0, boxBatch.buf); pass.draw(36, n.boxShade); }
+      if (n.mob) { luxUse(o, pass, "castMob"); pass.setVertexBuffer(0, mobMesh.buf); pass.draw(n.mob); }
+      if (n.flatShade) { luxUse(o, pass, "castThin"); pass.setVertexBuffer(0, flatLoose.buf); pass.draw(n.flatShade); }
       pass.end();
-      if (o.size.mobs) {
-        pass = luxPass(enc, [], { view: v.wet, depthClearValue: 1, depthLoadOp: "clear", depthStoreOp: "store" });
-        luxUse(o, pass, "castWater");
-        for (const s of list) if (s.wet.water && s.wet.indexBuf) { pass.setVertexBuffer(0, s.wet.buf); pass.setIndexBuffer(s.wet.indexBuf, s.wet.indexType); pass.drawIndexed(s.wet.water * 6, 1, 0, s.wet.lava); }
-        pass.end();
-      }
     }
     // ---- 把看得到的东西画进几张图 ----
-    pass = luxPass(enc, [f.a, f.b, f.c], { view: f.deep, depthClearValue: 0, depthLoadOp: "clear", depthStoreOp: "store" });
+    pass = luxPass(enc, [f.a, f.b, f.c, f.d], { view: f.deep, depthClearValue: 0, depthLoadOp: "clear", depthStoreOp: "store" });
     luxUse(o, pass, "solid"); encodeTerrainPlan(pass, terrainPlan, 0);
     luxUse(o, pass, "holes"); encodeTerrainPlan(pass, terrainPlan, 1);
-    const put = (name, buf, count) => { if (count) { luxUse(o, pass, name); pass.setVertexBuffer(0, buf); pass.draw(count); } };
-    put("body", playerBuf, n.player);
-    if (n.loose) { luxUse(o, pass, "lump"); pass.setVertexBuffer(0, lumpBatch.buf); pass.draw(36, n.loose); }
+    const put = (name, buf, count, past) => { if (count) { luxUse(o, pass, name); pass.setVertexBuffer(0, buf); if (past) pass.setVertexBuffer(1, past); pass.draw(count); } };
+    put("body", playerBuf, n.player, pasts.body);
+    if (n.loose) { luxUse(o, pass, "lump"); pass.setVertexBuffer(0, lumpBatch.buf); pass.setVertexBuffer(1, pasts.lump); pass.draw(36, n.loose); }
     luxUse(o, pass, "lava"); for (const s of visible) if (s.wet.lava) { pass.setVertexBuffer(0, s.wet.buf); pass.draw(s.wet.lava); }
     luxUse(o, pass, "thin"); for (const { wet } of visible) if (wet.plants) { pass.setVertexBuffer(0, wet.buf); pass.draw(wet.plants, 1, wet.lava + wet.water * 4); }
-    put("thin", flatLoose.buf, n.flat);
-    if (itemPlan.length) { luxUse(o, pass, "item"); pass.setVertexBuffer(0, itemBatch.buf); for (const [m, first, k] of itemPlan) { pass.setVertexBuffer(1, m.buf); pass.draw(m.n, k, 0, first); } }
-    if (n.box) { luxUse(o, pass, "box"); pass.setVertexBuffer(0, boxBatch.buf); pass.draw(36, n.box); }
-    put("mob", mobMesh.buf, n.mob); put("sign", signMesh.buf, n.sign);
+    put("flat", flatLoose.buf, n.flat, pasts.flat);
+    if (itemPlan.length) { luxUse(o, pass, "item"); pass.setVertexBuffer(0, itemBatch.buf); pass.setVertexBuffer(2, pasts.item); for (const [m, first, k] of itemPlan) { pass.setVertexBuffer(1, m.buf); pass.draw(m.n, k, 0, first); } }
+    if (n.box) { luxUse(o, pass, "box"); pass.setVertexBuffer(0, boxBatch.buf); pass.setVertexBuffer(1, pasts.box); pass.draw(36, n.box); }
+    put("mob", mobMesh.buf, n.mob, pasts.mob); put("sign", signMesh.buf, n.sign);
     if (n.dust) { luxUse(o, pass, "dust"); pass.setVertexBuffer(0, dustBuf); pass.draw(6, n.dust); }
     if (n.hand || n.flatHand || n.map) {
       pass.setViewport(0, 0, f.w, f.h, 0.9, 1);   // 手占最前面的一小段深度
-      put("loose", handBuf, n.hand); put("thin", flatHand.buf, n.flatHand); put("sign", mapMesh.buf, n.map); put("signDeep", mapMesh.buf, n.map);
+      put("hand", handBuf, n.hand, pasts.hand); put("handFlat", flatHand.buf, n.flatHand, pasts.handFlat); put("map", mapMesh.buf, n.map, pasts.map); put("mapDeep", mapMesh.buf, n.map, pasts.map);
     }
     pass.end();
     // ---- 算光 ----
@@ -12255,7 +12458,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     buildDrops(cam);
     buildEntities(part, cam, r, up);
     const looseCount = batchUpload(lumpBatch);   // 生物手里拿的方块也在这一批里
-    if (pose.entities.bobber) drawBobber(part, cam, r, up, f, [r, up]);
+    if (pose.entities.bobber) { trail("bobber"); drawBobber(part, cam, r, up, f, [r, up]); }
     const dustCount = buildDust(part, cam, f);
     // 手始终用 70 度视野画，疾跑拉宽视野时不变形
     const keep = th / Math.tan(35 * DEG);
@@ -12265,6 +12468,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     buildRain(part, cam);
     const rainCount = plainUpload(rainMesh), boltCount = plainUpload(boltMesh), auraCount = plainUpload(auraMesh);
     buildFire(v => [0, 1, 2].map(i => cam[i] + (r[i] * v[0] + up[i] * v[1]) * keep - f[i] * v[2]));
+    trail("me");
     const playerCount = view && !pose.dead ? buildPlayer() : 0, boxMain = boxBatch.n, flatMain = flatLoose.n;
     // 光影：第一人称时玩家自己看不见，但影子要有。多出来的排在后面，只画进阴影图
     const playerShade = luxRaw && lux.size.mobs && !view && !pose.dead && !spectating && pose.sleeping < 0 ? buildPlayer() : playerCount;
@@ -16999,21 +17203,22 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const view3 = [unit([r[0], 0, r[2]]), up], face3 = [r, up];
     for (const m of renderCandidates("mobs",cam,video.view*16)) if (!(m.watched && !view) && inSight(m.p, (typeOf(m).w * 2 + typeOf(m).h) / 3, cam)) {
       const p=mixTo(m.prev,m.p,t), T=typeOf(m), r=Math.max(T.w,T.h)+0.4;
-      if (m.kind === "ghast" ? entityVisible([p[0], p[1] - 4, p[2]], cam, 3.2, 8.8) : entityVisible(p,cam,r,T.h+0.7)) { drawMob(m,t,view3); drawnMobs++; }
+      if (m.kind === "ghast" ? entityVisible([p[0], p[1] - 4, p[2]], cam, 3.2, 8.8) : entityVisible(p,cam,r,T.h+0.7)) { trail(m); drawMob(m,t,view3); drawnMobs++; }
     }
-    for (const c of renderCandidates("carts",cam,renderRange(1))) if (inSight(c.p, 1, cam) && entityVisible(mixTo(c.prev, c.p, t), cam, 1, 1)) drawCart(c, t);
-    for (const a of renderCandidates("arrows",cam,renderRange(5))) if (inSight(a.p, 5, cam) && entityVisible(mixTo(a.prev,a.p,t),cam,0.8,0.2)) drawArrow(a,t);
-    for (const a of renderCandidates("shots",cam,renderRange(0.5))) if (a.age >= 2 || far(a.p, cam) >= 3.5) { const p = mixTo(a.prev, a.p, t); if (inSight(p, 0.5, cam) && entityVisible(p, cam, 0.4, 0.5)) sprite(mobMesh, [p[0], p[1] + 0.125, p[2]], 0.25, [a.kind === "pearl" ? 32 : a.kind ? 16 : 0, 32, 16], hiLayer(SLIME_LAYER), face3, levelsAt(...p)); }
-    for (const a of renderCandidates("fireballs",cam,renderRange(1))) if (a.age >= 1) { const p = mixTo(a.prev, a.p, t); if (inSight(p, 1, cam) && entityVisible(p, cam, 0.8, 1.2)) sprite(mobMesh, [p[0], p[1] + 0.375, p[2]], 0.75, [40, 48, 16], hiLayer(CHICKEN_LAYER), face3); }
-    for (const a of arts) { const { w, h } = artPlace(a), [lo, hi] = artBox(a), mid = lo.map((v, i) => (v + hi[i]) / 2); if (far(mid, cam) < 64 * Math.max(1, Math.sqrt(w * h) / 1.5) && entityVisible([mid[0], lo[1], mid[2]], cam, w / 2 + 0.1, h)) drawArt(a); }
-    for (const key of chests.keys()) { const c = key.split(",").map(Number); if (far(c, cam) < 64 && isChest(blockAt(...c)) && entityVisible([c[0] + 0.5, c[1], c[2] + 0.5], cam, 0.8, 1.2)) drawChest(key, t); }
-    for (const [key, o] of spawners) { const c = key.split(",").map(Number); if (far(c, cam) < 64 && blockAt(...c) === SPAWNER && entityVisible([c[0] + 0.5, c[1], c[2] + 0.5], cam, 0.8, 1)) drawSpawner(key, o, t, view3); }
+    for (const c of renderCandidates("carts",cam,renderRange(1))) if (inSight(c.p, 1, cam) && entityVisible(mixTo(c.prev, c.p, t), cam, 1, 1)) { trail(c); drawCart(c, t); }
+    for (const a of renderCandidates("arrows",cam,renderRange(5))) if (inSight(a.p, 5, cam) && entityVisible(mixTo(a.prev,a.p,t),cam,0.8,0.2)) { trail(a); drawArrow(a,t); }
+    for (const a of renderCandidates("shots",cam,renderRange(0.5))) if (a.age >= 2 || far(a.p, cam) >= 3.5) { const p = mixTo(a.prev, a.p, t); if (inSight(p, 0.5, cam) && entityVisible(p, cam, 0.4, 0.5)) trail(a), sprite(mobMesh, [p[0], p[1] + 0.125, p[2]], 0.25, [a.kind === "pearl" ? 32 : a.kind ? 16 : 0, 32, 16], hiLayer(SLIME_LAYER), face3, levelsAt(...p)); }
+    for (const a of renderCandidates("fireballs",cam,renderRange(1))) if (a.age >= 1) { const p = mixTo(a.prev, a.p, t); if (inSight(p, 1, cam) && entityVisible(p, cam, 0.8, 1.2)) trail(a), sprite(mobMesh, [p[0], p[1] + 0.375, p[2]], 0.75, [40, 48, 16], hiLayer(CHICKEN_LAYER), face3); }
+    for (const a of arts) { const { w, h } = artPlace(a), [lo, hi] = artBox(a), mid = lo.map((v, i) => (v + hi[i]) / 2); if (far(mid, cam) < 64 * Math.max(1, Math.sqrt(w * h) / 1.5) && entityVisible([mid[0], lo[1], mid[2]], cam, w / 2 + 0.1, h)) { trail(a); drawArt(a); } }
+    for (const key of chests.keys()) { const c = key.split(",").map(Number); if (far(c, cam) < 64 && isChest(blockAt(...c)) && entityVisible([c[0] + 0.5, c[1], c[2] + 0.5], cam, 0.8, 1.2)) { trail(key); drawChest(key, t); } }
+    for (const [key, o] of spawners) { const c = key.split(",").map(Number); if (far(c, cam) < 64 && blockAt(...c) === SPAWNER && entityVisible([c[0] + 0.5, c[1], c[2] + 0.5], cam, 0.8, 1)) { trail(o); drawSpawner(key, o, t, view3); } }
     // 点着的 TNT：每 5 刻闪一次白，最后 10 刻鼓起来
     for (const o of renderCandidates("primed",cam,renderRange(0.98))) if (inSight(o.p, 0.98, cam)) {
       const p=mixTo(o.prev,o.p,t);
       if (!entityVisible(p,cam,1.1,1.4)) continue;
       const left = o.fuse - t + 1, swell = left < 10 ? 1 + clamp(1 - left / 10, 0, 1) ** 4 * 0.3 : 1, lit = levelsAt(p[0], p[1] + 0.5, p[2]);
       const flags = Math.floor(o.fuse / 5) % 2 ? 0 : 11 << 28, k = 0.98 * swell;
+      trail(o);
       FACES.forEach((q, f) => {
         const u = f === 2 ? 16 : f === 3 ? 32 : 0, c = [0, 1, 2, 3].map(i => [p[0] + (q[i * 3] - 0.5) * k, p[1] + 0.49 + (q[i * 3 + 1] - 0.5) * k, p[2] + (q[i * 3 + 2] - 0.5) * k]);
         plainQuad(mobMesh, c, UV.map(([a, b]) => [(u + a * 16) / 64, b / 4]), (19 | 128 | lit[0] << 8 | lit[1] << 12 | Math.round(255 * FACE_SHADE[f]) << 16 | flags) >>> 0);
@@ -17027,7 +17232,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       if (d < 64 && entityVisible([c[0]+0.5,c[1]+0.5,c[2]+0.5],cam,0.8,0.8)) near.push([d,key,o]);
     }
     near.sort((a, b) => a[0] - b[0]);
-    for (const [, key, o] of near.slice(0, 256)) drawSign(key, o);
+    for (const [, key, o] of near.slice(0, 256)) { trail(o); drawSign(key, o); }
     for (const o of renderCandidates("orbs",cam,renderRange(0.5))) if (inSight(o.p, 0.5, cam)) { const p = mixTo(o.prev, o.p, t), i = 10 - ORB_SIZES.indexOf(o.n); if (!entityVisible(p,cam,0.4,0.4)) continue; sprite(glowMesh, [p[0], p[1] + 0.1 + 0.15, p[2]], 0.15, [i % 4 * 16, (i >> 2) * 16, 16], 6, face3); }
     for (const q of puffs) {
       const p = mixTo(q.prev, q.p, t);
@@ -18019,7 +18224,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     mining: "cell progress".split(" "),
   };
   // 不变的视觉记录可以安全共享（对象及向量冻结）；静止生物/粒子不必每刻重新分配。
-  const renderRecordCache=new WeakMap(),renderListCache=new WeakMap();
+  const renderRecordCache=new WeakMap(),renderListCache=new WeakMap(),recordOwner=new WeakMap();   // recordOwner：记录 -> 原来的东西
   const renderSnapshotStats={recordsCreated:0,recordsReused:0,listsCreated:0,listsReused:0};
   function renderValueEqual(value,old,key){
     if(key==="ride")return !!value===old;
@@ -18042,7 +18247,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       out[key] = renderValueEqual(value,old,key)?old:key === "ride" ? !!value : Array.isArray(value) || ArrayBuffer.isView(value) ? Object.freeze(Array.from(value)) : value;
     }
     const view=Object.freeze(out);
-    renderRecordCache.set(o,{fields,view});renderSnapshotStats.recordsCreated++;
+    renderRecordCache.set(o,{fields,view});recordOwner.set(view,o);renderSnapshotStats.recordsCreated++;
     return view;
   }
   function renderList(list, fields){
