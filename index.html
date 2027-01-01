@@ -973,6 +973,7 @@ struct Lux {
   high  : vec4f,     // 远处高耸的积云、鱼鳞云、夜光云、极光各有多少
   glowA : vec4f,     // 极光下面的颜色，w = 1 时天上有东西要画（云或者极光）
   glowB : vec4f,     // 极光上面的颜色，w = 风有多大（0-1）
+  sheet : vec4f,     // 这一天的云型：x = 低云铺成一整片的程度，y = 高处一层毛玻璃似的云有多少，z = 云里的闪光
 };
 @group(1) @binding(0) var<uniform> l : Lux;
 override HAND : bool = false;   // 第一人称的手：跟着镜头走
@@ -1479,7 +1480,7 @@ fn skyUv(d : vec3f) -> vec2f {
   let gray = lum(sum);
   sum = max(mix(vec3f(gray), sum, 1.12), vec3f(0.0));
   sum = mix(sum, gray * vec3f(0.62, 0.72, 0.86), 0.85 * l.wet.x);
-  return vec4f(sum + l.wet.z * vec3f(1.1, 1.2, 1.5), 1.0);
+  return vec4f(sum + l.wet.z * vec3f(0.5, 0.56, 0.7), 1.0);
 }
 fn skyGlow(d : vec3f) -> vec3f {   // 往脚下看时不再分东南西北
   let c = textureSampleLevel(skyTex, fine, skyUv(d) * vec2f(1.0, 0.985) + vec2f(0.0, 0.0075), 0.0).rgb;
@@ -1502,22 +1503,33 @@ fn cloudBulk(p : vec2f) -> f32 { return ramp(1.0 - l.cloud.x, 1.0 - l.cloud.x + 
 fn cloudThick(p : vec3f, fuzzy : bool) -> f32 {
   let low = (p.y - CLOUD_LOW) / CLOUD_TALL;
   if (low <= 0.0 || low >= 1.0) { return 0.0; }
-  var d = cloudBulk(p.xz) - smoothstep(0.15, 1.0, low) * 0.85;
-  d *= smoothstep(0.0, 0.12, low);
+  let bulk = cloudBulk(p.xz);
+  let flat_ = l.sheet.x;
+  var d = (bulk - smoothstep(0.15, 1.0, low) * 0.85) * smoothstep(0.0, 0.14, low);
+  if (flat_ > 0.0) { d = mix(d, bulk * smoothstep(0.0, 0.1, low) * (1.0 - smoothstep(0.2, 0.46 + 0.1 * bulk, low)), flat_); }   // 铺平的那种又薄又宽
   if (d <= 0.0) { return 0.0; }
   if (fuzzy) {
     let q = vec3f(p.x + l.cloud.y, p.y, p.z + l.cloud.z);
     let a = textureSampleLevel(puff, wrapS, (q + vec3f(l.cloud.y * 0.25, 0.0, 0.0)) / 96.0, 0.0);
-    d -= a.r * 0.34 * (1.0 - d * 0.5);
+    d -= a.r * 0.34 * (1.0 - d * 0.5) * (1.0 - 0.6 * flat_);
     if (TIER >= 1 && d > 0.0) {
       let b = textureSampleLevel(puff, wrapS, (q * vec3f(1.0, 1.4, 1.0) + vec3f(l.cloud.y * 0.5, 0.0, 0.0)) / 32.0, 0.0);
       d -= mix(b.g, 1.0 - b.g, low) * 0.2;
       if (TIER >= 3 && d > 0.0) { d -= (1.0 - textureSampleLevel(puff, wrapS, q / 12.0, 0.0).g) * 0.06; }
     }
   }
-  return clamp(d * 3.6, 0.0, 1.0);
+  return clamp(d * mix(2.2, 6.5, smoothstep(0.05, 0.6, low)), 0.0, 1.0) * mix(0.35, 1.0, smoothstep(0.02, 0.3, low));   // 底下虚，顶上实
 }
 const CLOUD_LOSS = 0.085;
+// 光在云里来回弹：每弹一次弱一半，也散得更开。离太阳很近的薄边格外亮
+fn bounces(c : f32, deep : f32) -> f32 {
+  var lit = 0.0; var amount = 1.0; var spread = 1.0;
+  for (var k = 0; k < 4; k++) {
+    lit += amount * exp(-deep * spread) * (0.72 * lobe(c, 0.78 * spread) + 0.28 * lobe(c, -0.25 * spread));
+    amount *= 0.52; spread *= 0.5;
+  }
+  return lit + 0.06 * exp(-deep * 1.4) * lobe(c, 0.965);
+}
 struct Haze { light : vec3f, left : f32 };
 fn cloudMarch(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
   let a = (CLOUD_LOW - eye.y) / d.y;
@@ -1562,16 +1574,15 @@ fn cloudMarch(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
     for (var k = 0; k < select(5, 4, TIER < 2); k++) { q += toward * reach; deep += cloudThick(q, k < 2) * reach; reach *= 1.9; }
     let low = (p.y - CLOUD_LOW) / CLOUD_TALL;
     let gone = exp(-thick * CLOUD_LOSS * small);
-    // 光在云里来回弹：每弹一次弱一半，也散得更开
-    var lit = 0.0;
-    var amount = 1.0;
-    var spread = 1.0;
-    for (var k = 0; k < 4; k++) {
-      lit += amount * exp(-deep * CLOUD_LOSS * spread) * (0.72 * lobe(c, 0.78 * spread) + 0.28 * lobe(c, -0.25 * spread));
-      amount *= 0.52; spread *= 0.5;
+    let lit = bounces(c, deep * CLOUD_LOSS);
+    // 天光从上面来：往上量一量还有多厚的云。地面再往上反一点，照亮云底
+    var soft = mix(beneath, above, 0.25 + 0.75 * low) * mix(0.34, 1.0, smoothstep(0.0, 0.65, low)) * mix(1.0, 0.7, thick);
+    if (TIER >= 2) {
+      let roof = cloudThick(p + vec3f(0.0, 9.0, 0.0), true) * 16.0 + cloudThick(p + vec3f(0.0, 32.0, 0.0), false) * 38.0;
+      soft = above * (0.1 + 0.9 * exp(-roof * 0.045)) + beneath * 0.5 * exp(-low * 3.0);
     }
     let powder = 1.0 - exp(-thick * 9.0 - 0.35);
-    var here = direct * lit * 4.2 * mix(powder, 1.0, 0.5 + 0.5 * c) + mix(beneath, above, 0.25 + 0.75 * low) * mix(0.34, 1.0, smoothstep(0.0, 0.65, low)) * mix(1.0, 0.7, thick);   // 云底照不到天光，发灰
+    var here = direct * lit * 4.2 * mix(powder, 1.0, 0.5 + 0.5 * c) + soft;
     {   // 云肚子一团深一团浅；下雨时最明显
       let s = p.xz + l.cloud.yz;
       let n = textureSampleLevel(mottle, wrapS, s / 1536.0 + 0.11, 0.0).r * 0.6 + textureSampleLevel(mottle, wrapS, (s + l.cloud.yz) * vec2f(1.0, 1.5) / 512.0, 0.0).g * 0.4;
@@ -1604,24 +1615,56 @@ fn wisps(eye : vec3f, d : vec3f) -> Haze {
   let above = textureLoad(lampTex, vec2i(10, 0), 0).rgb / PI;
   return Haze((direct * (0.8 * lobe(c, 0.7) + 0.35 * lobe(c, 0.0)) * 1.6 + above * 0.7) * t, 1.0 - t);
 }
-// 鱼鳞云：高空里一小块一小块排成片
-fn scales(eye : vec3f, d : vec3f) -> Haze {
-  if (d.y < 0.03 || l.high.y < 0.01) { return Haze(vec3f(0.0), 1.0); }
-  let p = eye.xz + d.xz * ((440.0 - eye.y) / d.y) + l.cloud.yz;
+// 中间那层高积云：高空里一小块一小块排成片，有厚度，朝着太阳的一边亮、背着的一边暗。
+// 有的日子换成高层云：一整层毛玻璃，太阳在后面糊成一团亮
+const SCALE_LOW = 430.0;
+const SCALE_TALL = 42.0;
+fn scaleAt(p : vec3f, much : f32, skew : vec2f) -> f32 {
+  let h = (p.y - SCALE_LOW) / SCALE_TALL;
+  if (h <= 0.0 || h >= 1.0) { return 0.0; }
+  let n = textureSampleLevel(mottle, wrapS, (p.xz + l.cloud.yz + skew) * vec2f(1.0, 1.5) / 192.0, 0.0).g;
+  var d = (much * ramp(0.34, 0.72, n + 0.16 * much - 0.05) - smoothstep(0.25, 1.0, h) * 0.8) * smoothstep(0.0, 0.22, h);
+  if (d <= 0.0) { return 0.0; }
+  d -= (1.0 - textureSampleLevel(puff, wrapS, (p + vec3f(l.cloud.y, 0.0, l.cloud.z)) / 48.0, 0.0).g) * 0.14 * (1.0 - d);
+  return clamp(d * mix(2.0, 6.0, h), 0.0, 1.0);
+}
+fn scales(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
+  if (d.y < 0.03 || max(l.high.y, l.sheet.y) < 0.01) { return Haze(vec3f(0.0), 1.0); }
+  let p = eye.xz + d.xz * ((SCALE_LOW + 10.0 - eye.y) / d.y) + l.cloud.yz;
   let wide = textureSampleLevel(mottle, wrapS, p / 3072.0 + 0.61, 0.0);
-  let where_ = ramp(0.66 - 0.24 * l.high.y, 0.86 - 0.24 * l.high.y, wide.r * 0.75 + wide.b * 0.25);
-  if (where_ <= 0.0) { return Haze(vec3f(0.0), 1.0); }
-  let skew = (textureSampleLevel(mottle, wrapS, p / 768.0, 0.0).rb - 0.5) * 90.0;
-  let q = p + skew;
-  let grainy = textureSampleLevel(mottle, wrapS, q * vec2f(1.0, 1.5) / 192.0, 0.0).g;
-  let bulk = where_ * ramp(0.34, 0.72, grainy + 0.16 * where_ - 0.05);
-  let toward = textureSampleLevel(mottle, wrapS, (q + l.light.xz * 9.0) * vec2f(1.0, 1.5) / 192.0, 0.0).g;
-  let t = bulk * 0.82 * ramp(0.03, 0.14, d.y);
   let c = dot(d, l.light.xyz);
   let direct = textureLoad(lampTex, vec2i(1, 0), 0).rgb;
   let above = textureLoad(lampTex, vec2i(10, 0), 0).rgb / PI;
-  let lit = exp(-bulk * 1.1 - max(toward - grainy, 0.0) * 5.0);
-  return Haze((direct * lit * (0.75 * lobe(c, 0.6) + 0.45 * lobe(c, 0.0)) * 3.4 + above * 0.85) * t, 1.0 - t);
+  var out = Haze(vec3f(0.0), 1.0);
+  let much = ramp(0.66 - 0.24 * l.high.y, 0.86 - 0.24 * l.high.y, wide.r * 0.75 + wide.b * 0.25) * (1.0 - 0.8 * l.sheet.y);
+  let haze = ramp(0.03, 0.14, d.y);
+  if (much > 0.0) {
+    let skew = (textureSampleLevel(mottle, wrapS, p / 768.0, 0.0).rb - 0.5) * 90.0;
+    let count = select(10, 5, TIER < 2);
+    let long = min(SCALE_TALL / d.y, 260.0) / f32(count);
+    let from_ = (SCALE_LOW - eye.y) / d.y;
+    var sum = vec3f(0.0); var left = 1.0;
+    for (var i = 0; i < count; i++) {
+      let q = eye + d * (from_ + (f32(i) + jitter) * long);
+      let thick = scaleAt(q, much, skew);
+      if (thick <= 0.0) { continue; }
+      let deep = scaleAt(q + l.light.xyz * 6.0, much, skew) * 9.0 + scaleAt(q + l.light.xyz * 18.0, much, skew) * 16.0;
+      let gone = exp(-thick * 0.075 * long);
+      let h = (q.y - SCALE_LOW) / SCALE_TALL;
+      sum += left * (1.0 - gone) * (direct * bounces(c, deep * 0.12) * 3.4 * mix(1.0 - exp(-thick * 6.0 - 0.4), 1.0, 0.5 + 0.5 * c) + above * (0.3 + 0.6 * h));
+      left *= gone;
+      if (left < 0.03) { break; }
+    }
+    out = Haze(sum * haze, mix(1.0, left, haze));
+  }
+  if (l.sheet.y > 0.01) {
+    let n = textureSampleLevel(mottle, wrapS, (p + (wide.rb - 0.5) * 300.0) * vec2f(1.0, 2.0) / 1024.0, 0.0);
+    let thick = l.sheet.y * ramp(0.3, 0.72, wide.r * 0.8 + wide.b * 0.2) * (0.1 + 1.5 * n.r * n.r + 0.35 * n.g);
+    let left = exp(-thick * 1.1 * min(1.0 / max(d.y, 0.2), 2.0) * haze);
+    let light = direct * (bounces(c, thick * 1.6) * 2.4 + 0.25 * lobe(c, 0.9) * exp(-thick)) + above * 0.8;
+    out = Haze(out.light + out.left * light * (1.0 - left), out.left * left);
+  }
+  return out;
 }
 // 远处高耸的积云：一座座往上堆，离得很远，只在天边看得到
 const HEAP_LOW = 215.0;
@@ -1775,7 +1818,7 @@ fn drape(far : vec4f, near : Haze) -> vec4f { return vec4f(near.light + near.lef
   var sky = vec4f((aurora(d, jitter) + silver(d)) * (1.0 - l.wet.x), 1.0);
   if (l.cloud.w > 0.5) {
     sky = drape(sky, wisps(eye, d));
-    sky = drape(sky, scales(eye, d));
+    sky = drape(sky, scales(eye, d, jitter));
     sky = drape(sky, heaps(eye, slope, jitter));
     sky = drape(sky, cloudMarch(eye, slope, jitter));
     sky = drape(sky, slits(eye, d));
@@ -1791,7 +1834,12 @@ fn domeAt(d : vec3f) -> vec4f {
   if (l.glowA.w < 0.5) { return vec4f(0.0, 0.0, 0.0, 1.0); }
   let a = textureSampleLevel(domeOld, fine, fold(shifted(d, l.domeA.xyz).xzy), 0.0);
   let b = textureSampleLevel(domeNew, fine, fold(shifted(d, l.domeB.xyz).xzy), 0.0);
-  return mix(a, b, l.domeA.w);
+  var c = mix(a, b, l.domeA.w);
+  if (l.sheet.z > 0.0 && d.y > 0.0) {   // 闪电从里面把云照亮，一团亮一团暗
+    let n = textureSampleLevel(mottle, wrapS, d.xz / (d.y + 0.25) * 0.11 + 0.2, 0.0);
+    c = vec4f(c.rgb + l.sheet.z * (1.0 - c.a) * vec3f(1.5, 1.7, 2.3) * (0.02 + 2.2 * pow(ramp(0.36, 0.8, n.r), 2.0)), c.a);
+  }
+  return c;
 }
 // 云挡住了多少太阳光：沿着阳光看上去有多厚
 fn cloudShade(rel : vec3f) -> f32 {
@@ -1856,7 +1904,7 @@ fn cloudOver(c : vec3f, rel : vec3f, d : vec3f) -> vec3f {
   let power = select(moonPower(), sunPower(), bySun) * clearAt(0.25, l.light.y) * dusty;
   let gray = lum(power);
   let beam = mix(power, vec3f(gray), 0.7 * l.wet.x);
-  if (k == 0) { return vec4f(beam * ramp(0.0, 0.05, l.light.y) * (1.0 - 0.88 * l.wet.x), 1.0); }
+  if (k == 0) { return vec4f(beam * ramp(0.0, 0.05, l.light.y) * (1.0 - 0.88 * l.wet.x) * (1.0 - 0.4 * l.sheet.y), 1.0); }   // 高处罩着一层云时，地上的阳光也软一些
   if (k == 1) { return vec4f(beam * ramp(-0.03, 0.05, l.light.y) * (1.0 - 0.8 * l.wet.x), 1.0); }
   if (k == 10) {   // 照到云顶的天光：不算云自己，不然云和天光互相照，越来越亮
     var above = vec3f(0.0);
@@ -12630,7 +12678,11 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     // 云：每天多少不一样，下雨时布满
     const days = dayTime / 24000, luck = d => (Math.sin(d * 12.9898 + 4.1) * 43758.5453 % 1 + 1) % 1, turnOver = Math.max(0, Math.min(1, (days % 1 - 0.7) / 0.3));
     const mood = luck(Math.floor(days)) + (luck(Math.floor(days) + 1) - luck(Math.floor(days))) * turnOver * turnOver * (3 - 2 * turnOver), drift = (renderSnapshot.clock + part) / 20;
-    d.set([0.45 + 0.12 * mood + (0.86 - 0.45 - 0.12 * mood) * wetness, drift * 1.1 % PERIOD, drift * 0.45 % PERIOD, video.clouds && !dim ? 1 : 0], 92);
+    // 云型：大多数日子是一团团的，有的日子低低铺成一片，有的日子高处罩着一层薄的
+    const type = salt => { const at = d => Math.max(0, Math.min(1, (luck(d * 1.73 + salt) - 0.58) / 0.3)), k = turnOver * turnOver * (3 - 2 * turnOver), day = Math.floor(days); return at(day) + (at(day + 1) - at(day)) * k; };
+    const sheet = type(8.3) * (1 - wetness), veil = type(3.9) * (1 - wetness), cover = 0.42 + 0.17 * mood + 0.07 * sheet;
+    d.set([sheet, veil, flash, 0], 156);
+    d.set([cover + (0.86 - cover) * wetness, drift * 1.1 % PERIOD, drift * 0.45 % PERIOD, video.clouds && !dim ? 1 : 0], 92);
     const held = renderSnapshot.appearance, lamp = [held.held, held.heldOff].map(b => b ? beacon(b) : null).reduce((a, b) => !b ? a : !a || b[3] > a[3] ? b : a, null);
     d.set(lamp ? [...lamp.slice(0, 3).map(v => v * lamp[3] / 15), 1] : [0, 0, 0, 1], 104);
     const noon = Math.max(0, Math.min(1, sun[1] * 2.2)), mist = sun[1] > 0 ? (early ? 0.0032 : 0.0021) * (1 - noon) + 0.00005 : early ? 0.0026 : 0.0017;
