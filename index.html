@@ -973,7 +973,7 @@ struct Lux {
   high  : vec4f,     // 远处高耸的积云、鱼鳞云、夜光云、极光各有多少
   glowA : vec4f,     // 极光下面的颜色，w = 1 时天上有东西要画（云或者极光）
   glowB : vec4f,     // 极光上面的颜色，w = 风有多大（0-1）
-  sheet : vec4f,     // 这一天的云型：x = 低云铺成一整片的程度，y = 高处一层毛玻璃似的云有多少，z = 云里的闪光
+  sheet : vec4f,     // 这一天的云型：x = 低云铺成一整片的程度，y = 高处一层毛玻璃似的云有多少，z = 云里的闪光，w = 1 时云图只画上半边天
 };
 @group(1) @binding(0) var<uniform> l : Lux;
 override HAND : bool = false;   // 第一人称的手：跟着镜头走
@@ -1810,7 +1810,7 @@ fn slits(eye : vec3f, d : vec3f) -> Haze {
 // 天上的东西画成一张图：每一点是一个方向，每帧只画十六分之一。从远到近一层层盖上去
 fn drape(far : vec4f, near : Haze) -> vec4f { return vec4f(near.light + near.left * far.rgb, near.left * far.a); }
 @fragment fn lfDome(v : Sky) -> @location(0) vec4f {
-  var d = unfold(v.ndc * vec2f(0.5, -0.5) + 0.5).xzy;
+  var d = domeWay(v.ndc * vec2f(0.5, -0.5) + 0.5);
   let eye = u.camPos.xyz;
   if (eye.y < CLOUD_LOW - 20.0) { d = normalize(vec3f(d.x, max(d.y, 0.006), d.z)); }   // 在云下面：地平线以下和地平线上一样，交界处才没有锯齿
   let slope = vec3f(d.x, select(min(d.y, -0.004), max(d.y, 0.004), d.y >= 0.0), d.z);
@@ -1830,10 +1830,47 @@ fn shifted(d : vec3f, moved : vec3f) -> vec3f {
   let t = select(4000.0, min(gap / d.y, 4000.0), gap * d.y > 0.0 && abs(gap) > 40.0 && abs(d.y) > 0.01);
   return normalize(d * t + moved);
 }
-fn domeAt(d : vec3f) -> vec4f {
+// 方向 <-> 云图上的位置。在云下面时整张图只装上半边天
+fn domeUv(d : vec3f) -> vec2f {
+  if (l.sheet.w < 0.5) { return fold(d.xzy); }
+  let p = d.xz / (abs(d.x) + abs(d.z) + max(d.y, 0.0));
+  return vec2f(p.x + p.y, p.x - p.y) * 0.5 + 0.5;
+}
+fn domeWay(e : vec2f) -> vec3f {
+  if (l.sheet.w < 0.5) { return unfold(e).xzy; }
+  let f = e * 2.0 - 1.0;
+  let p = vec2f(f.x + f.y, f.x - f.y) * 0.5;
+  return normalize(vec3f(p.x, 1.0 - abs(p.x) - abs(p.y), p.y));
+}
+// 直接看天时：按屏幕的精细程度把云边轻轻扰动一点，放大了也有细碎的边，不是糊的
+fn crisp(d : vec3f) -> vec3f {
+  let t = (CLOUD_LOW + 25.0 - u.camPos.y) / d.y;
+  if (TIER < 1 || d.y < 0.04 || t < 20.0) { return d; }
+  let p = u.camPos.xz + d.xz * t + l.cloud.yz;
+  let n = (textureSampleLevel(mottle, wrapS, p / 48.0, 0.0).rb - 0.5) * 0.7 + (textureSampleLevel(mottle, wrapS, p / 16.0 + 0.3, 0.0).br - 0.5) * 0.45;
+  return normalize(d + vec3f(n.x, 0.0, n.y) * 0.013 * d.y * (1.0 - ramp(400.0, 1800.0, t)));
+}
+// 放大云图：看周围 4 x 4 个点，斜边不会一格一格的
+fn smoothDome(t : texture_2d<f32>, uv : vec2f) -> vec4f {
+  let size = vec2f(textureDimensions(t));
+  let p = uv * size; let c = floor(p - 0.5) + 0.5; let f = p - c;
+  let w0 = f * (-0.35 + f * (0.7 - 0.35 * f)); let w1 = 1.0 + f * f * (-2.65 + 1.65 * f);
+  let w2 = f * (0.35 + f * (2.3 - 1.65 * f)); let w3 = f * f * (-0.35 + 0.35 * f);
+  let w12 = w1 + w2;
+  let a = (c - 1.0) / size; let b = (c + w2 / w12) / size; let e = (c + 2.0) / size;
+  let k = vec4f(w0.y * w12.x, w0.x * w12.y, w3.x * w12.y, w3.y * w12.x); let m = w12.x * w12.y;
+  let s = textureSampleLevel(t, fine, b, 0.0) * m + textureSampleLevel(t, fine, vec2f(b.x, a.y), 0.0) * k.x + textureSampleLevel(t, fine, vec2f(a.x, b.y), 0.0) * k.y
+    + textureSampleLevel(t, fine, vec2f(e.x, b.y), 0.0) * k.z + textureSampleLevel(t, fine, vec2f(b.x, e.y), 0.0) * k.w;
+  let v = s / (m + k.x + k.y + k.z + k.w);
+  return vec4f(max(v.rgb, vec3f(0.0)), clamp(v.a, 0.0, 1.0));
+}
+fn domeAt(d : vec3f) -> vec4f { return domeMix(d, false); }
+fn domeMix(d : vec3f, sharp : bool) -> vec4f {
   if (l.glowA.w < 0.5) { return vec4f(0.0, 0.0, 0.0, 1.0); }
-  let a = textureSampleLevel(domeOld, fine, fold(shifted(d, l.domeA.xyz).xzy), 0.0);
-  let b = textureSampleLevel(domeNew, fine, fold(shifted(d, l.domeB.xyz).xzy), 0.0);
+  let ua = domeUv(shifted(d, l.domeA.xyz)); let ub = domeUv(shifted(d, l.domeB.xyz));
+  var a : vec4f; var b : vec4f;
+  if (sharp && TIER >= 1) { a = smoothDome(domeOld, ua); b = smoothDome(domeNew, ub); }
+  else { a = textureSampleLevel(domeOld, fine, ua, 0.0); b = textureSampleLevel(domeNew, fine, ub, 0.0); }
   var c = mix(a, b, l.domeA.w);
   if (l.sheet.z > 0.0 && d.y > 0.0) {   // 闪电从里面把云照亮，一团亮一团暗
     let n = textureSampleLevel(mottle, wrapS, d.xz / (d.y + 0.25) * 0.11 + 0.2, 0.0);
@@ -1875,7 +1912,9 @@ fn skyBodies(d : vec3f) -> vec3f {
 fn skyAt(d : vec3f, bodies : bool) -> vec3f {
   var c = skyGlow(d);
   if (bodies && d.y > -0.05) { c += skyBodies(d); }
-  let over = domeAt(d);
+  var way = d;
+  if (bodies) { way = crisp(d); }
+  let over = domeMix(way, bodies);
   return c * over.a + over.rgb;
 }
 // 没有东西的地方和融进天空的远处：在云下面时，地平线以下没有云图，换成地平线那一圈云的平均
@@ -3304,7 +3343,7 @@ async function main() {
   const LUX_KEY = "voxel-dig-shaders", LUX_TIERS = ["低", "中", "高", "极致"];
   // 每一档：阴影图多大、阴影多远、云图多大、花草的影子画到多远、阳光照进水里要不要算深浅
   // scale：低档先用小一圈的画面算，再拼成整张
-  const LUX_SIZES = [{ shade: 1024, far: 80, dome: 320, herbs: 0, scale: 0.75 }, { shade: 2048, far: 112, dome: 448, herbs: 32, scale: 1 }, { shade: 2048, far: 128, dome: 720, herbs: 48, pool: true, scale: 1 }, { shade: 2560, far: 144, dome: 896, herbs: 64, pool: true, scale: 1 }];
+  const LUX_SIZES = [{ shade: 1024, far: 80, dome: 320, herbs: 0, scale: 0.75 }, { shade: 2048, far: 112, dome: 512, herbs: 32, scale: 1 }, { shade: 2048, far: 128, dome: 720, herbs: 48, pool: true, scale: 1 }, { shade: 2560, far: 144, dome: 896, herbs: 64, pool: true, scale: 1 }];
   // trying：第一次用某一档，还不知道这台设备行不行。画好几十帧以前就没了的话，下次打开先关着，免得一进来又卡死
   const luxWant = { on: 0, tier: 2 }, luxFine = new Set();
   let luxTrying = false;
@@ -12681,7 +12720,9 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     // 云型：大多数日子是一团团的，有的日子低低铺成一片，有的日子高处罩着一层薄的
     const type = salt => { const at = d => Math.max(0, Math.min(1, (luck(d * 1.73 + salt) - 0.58) / 0.3)), k = turnOver * turnOver * (3 - 2 * turnOver), day = Math.floor(days); return at(day) + (at(day + 1) - at(day)) * k; };
     const sheet = type(8.3) * (1 - wetness), veil = type(3.9) * (1 - wetness), cover = 0.42 + 0.17 * mood + 0.07 * sheet;
-    d.set([sheet, veil, flash, 0], 156);
+    o.rush = !fresh && Math.hypot(...moved) / Math.max(dt, 0.001) > 9;   // 跑得快：云图更新得勤一点
+    if (cam[1] < 168) o.wide = 1; else if (cam[1] > 174 || !o.wide) o.wide = 0;   // 在云下面：地平线以下用不着，整张图都拿来画上半边天，更清楚
+    d.set([sheet, veil, flash, o.wide], 156);
     d.set([cover + (0.86 - cover) * wetness, drift * 1.1 % PERIOD, drift * 0.45 % PERIOD, video.clouds && !dim ? 1 : 0], 92);
     const held = renderSnapshot.appearance, lamp = [held.held, held.heldOff].map(b => b ? beacon(b) : null).reduce((a, b) => !b ? a : !a || b[3] > a[3] ? b : a, null);
     d.set(lamp ? [...lamp.slice(0, 3).map(v => v * lamp[3] / 15), 1] : [0, 0, 0, 1], 104);
@@ -12697,7 +12738,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   // 云图轮流画：三张里两张在用，一张在画，每帧画十六分之一，画完一整张再换上去
   function luxDome(o, enc, N, cam) {
     if (!o.data[151]) return;
-    const at = [cam[0] + o.data[93], cam[1], cam[2] + o.data[94]], jump = o.domeSun && (N.sun[0] * o.domeSun[0] + N.sun[1] * o.domeSun[1] + N.sun[2] * o.domeSun[2] < 0.999 || Math.abs(N.wetness - o.domeWet) > 0.4);
+    const at = [cam[0] + o.data[93], cam[1], cam[2] + o.data[94]], jump = o.domeSun && (N.sun[0] * o.domeSun[0] + N.sun[1] * o.domeSun[1] + N.sun[2] * o.domeSun[2] < 0.999 || Math.abs(N.wetness - o.domeWet) > 0.4 || o.wide !== o.domeWide);
     const fresh = !o.domeSun || jump || Math.hypot(...o.domeAt[(o.domeTurn + 2) % 3].map((v, i) => v - at[i])) > 200;
     const draw = (from, to) => {
       const pass = enc.beginRenderPass({ colorAttachments: [{ view: o.views.domes[o.domeTurn], loadOp: "load", storeOp: "store" }] }), n = o.size.dome / 4;
@@ -12706,13 +12747,14 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       pass.end();
     };
     if (fresh) {
-      o.domeStep = 0; draw(0, 16); o.domeAt = [at, at, at]; o.domeSun = N.sun; o.domeWet = N.wetness;
+      o.domeStep = 0; draw(0, 16); o.domeAt = [at, at, at]; o.domeSun = N.sun; o.domeWet = N.wetness; o.domeWide = o.wide;
       // 三张都要有东西：把刚画好的当成新的，旧的那张这一帧先不用
       o.domeTurn = (o.domeTurn + 1) % 3; o.domeFresh = true;
     } else {
       if (!o.domeStep) { o.domeAt[o.domeTurn] = at; o.domeNext = N.sun; }
-      draw(o.domeStep, o.domeStep + 1);
-      if (++o.domeStep === 16) { o.domeStep = 0; o.domeTurn = (o.domeTurn + 1) % 3; o.domeSun = o.domeNext; o.domeWet = N.wetness; o.domeFresh = false; }
+      const next = Math.min(16, o.domeStep + (o.rush ? 2 : 1));
+      draw(o.domeStep, next);
+      if ((o.domeStep = next) === 16) { o.domeStep = 0; o.domeTurn = (o.domeTurn + 1) % 3; o.domeSun = o.domeNext; o.domeWet = N.wetness; o.domeFresh = false; }
     }
   }
   function drawLux(F) {
