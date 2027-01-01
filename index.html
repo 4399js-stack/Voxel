@@ -959,7 +959,7 @@ struct Lux {
   size  : vec4f,     // 画面的宽高和倒数
   jit   : vec4f,     // 这一帧的抖动；z = 阴影图的宽，w = 阴影能到多远
   wet   : vec4f,     // 雨的大小、地面有多湿、闪电，w = 1 是下界
-  eye   : vec4f,     // 镜头那里的天空光、方块光（0-1），离海平面多高，月相的亮度
+  eye   : vec4f,     // 镜头那里的天空光、方块光（0-1），头顶的水面比镜头高多少（不在水里是 0），月相的亮度
   cloud : vec4f,     // 云的多少，飘了多远（x、z），w = 0 时不画云
   domeA : vec4f,     // 画上上张、上一张云图时镜头在哪里（相对现在），w = 新的那张占多少
   domeB : vec4f,     // w = 快掉出世界时天空越来越黑
@@ -2152,6 +2152,7 @@ fn nightSight(c : vec3f, sky : f32, block : f32) -> vec3f {   // 夜里眼睛分
   let nether = l.wet.w > 0.5;
   if (z <= 0.0) {
     if (nether) { return vec4f(NETHER * 0.09, 1.0); }
+    if (l.eye.z > 0.0) { return vec4f(0.0, 0.0, 0.0, 1.0); }   // 在水里：最远处只有水
     return vec4f(nightSight(skyFar(d, true), 1.0, 0.0), 1.0);
   }
   let hand = isHand(z);
@@ -2188,7 +2189,9 @@ fn nightSight(c : vec3f, sky : f32, block : f32) -> vec3f {   // 夜里眼睛分
   var shine = vec3f(0.0);
   let look = -d;
   let leafy = select(select(0.0, 0.75, stuff == 1u), 0.8, stuff == 2u) + select(0.0, 0.18, stuff == 10u || stuff == 5u);
+  var wade = 0.0;   // 顺着阳光要穿过多少水
   if (!nether) {
+    wade = soaked(rel);
     let beam = textureLoad(lampTex, vec2i(0, 0), 0).rgb;
     let nl = dot(n, l.light.xyz);
     let cover = cloudShade(rel);
@@ -2198,7 +2201,7 @@ fn nightSight(c : vec3f, sky : f32, block : f32) -> vec3f {   // 夜里眼睛分
       if (l.more.w < 0.0) { s.lit = 0.0; }
       let open = s.lit * smoothstep(0.0, 0.13, sky);
       let faced = max(nl, 0.0) * 1.25 / (max(nl, 0.0) + 0.25);
-      let through = water(rel, n);
+      let through = sunk(rel, wade);
       var direct = vec3f(faced * (1.0 - 0.4 * leafy) * mix(1.0, nook, 0.5)) * open;
       if (leafy > 0.0 && sky > 0.06) {   // 光从树叶和草的背面透过来
         let k = clamp(color / sqrt(lum(color) + 0.0001) * 0.8, vec3f(0.0), vec3f(0.96));
@@ -2210,7 +2213,7 @@ fn nightSight(c : vec3f, sky : f32, block : f32) -> vec3f {   // 夜里眼睛分
       light += beam * cover * 0.036 * (1.0 - open) * sky * sky * sky * sky * nook;
       if (gloss.rough < 0.95) { shine += beam * cover * through * open * (1.0 - l.wet.x) * glint(n, look, gloss.rough, gloss.f0); }
     }
-    light += around(n) * sky * sky * nook * mix(side, 1.0, 0.5) * mix(1.0, 0.75, leafy);
+    light += around(n) * sky * sky * nook * mix(side, 1.0, 0.5) * mix(1.0, 0.75, leafy) * exp(-WATER_LOSS * min(wade, 30.0) * 0.12);
   } else { light += NETHER * (0.85 + 0.35 * n.y) * 2.0 * nook * side; }
   let lamps = lampsAt(rel, n, fireFall(block, sky, nook) * FIRE * 6.0);
   light += lamps * side + carried(rel, nook) * 6.0 * side * max(0.35, dot(n, look));
@@ -2228,7 +2231,7 @@ fn nightSight(c : vec3f, sky : f32, block : f32) -> vec3f {   // 夜里眼睛分
     }
   }
   if (!hand) {
-    if (!nether) { out = edgeFog(out, rel, d); }
+    if (l.eye.z > 0.0) { if (rel.y < l.eye.z) { out *= dyed(dist) * exp(-0.05 * max(dist - 50.0, 0.0)); } } else if (!nether) { out = edgeFog(out, rel, d); }
     if (u.extra.x > 0.0) {   // 新出现的区块慢慢显出来
       let at = vec3i(floor((rel + u.camPos.xyz - n * 0.25) / 16.0));
       let t = textureLoad(born, vec3i(at.x & 127, clamp(at.y + 4, 0, 23), at.z & 127), 0).r;
@@ -2286,24 +2289,49 @@ fn ripple(p : vec2f) -> vec2f {   // 雨点落在积水里的细波
   let b = textureSampleLevel(mottle, wrapS, p / 4.0 - vec2f(0.0, u.camPos.w * 0.37) + 0.5, 0.0).br;
   return (a + b - 1.0) * (0.4 + l.wet.x);
 }
-// 阳光照到水下：越深越暗越蓝，最高一档还有水面聚出来的光斑
-fn water(rel : vec3f, n : vec3f) -> vec3f {
-  if (TIER < 2) { return vec3f(1.0); }
-  let p = (l.shade * vec4f(rel, 1.0)).xyz;
-  if (max(abs(p.x), abs(p.y)) > 0.97) { return vec3f(1.0); }
-  let z = textureLoad(wetTex, vec2i(shadeUv(p.xy) * vec2f(textureDimensions(wetTex))), 0);
-  let t = (p.z - z) * SHADE_DEEP;
-  if (t < 0.04) { return vec3f(1.0); }
-  var c = exp(-WATER_LOSS * min(t, 40.0) * 0.55);
-  if (TIER >= 3) {
-    let s = rel.xz + l.light.xz * t + u.camPos.xz;
+// 镜头在水里时，水吸收多少、散射成什么颜色。沼泽的水发黄发绿
+fn bog() -> f32 { return ramp(1.5, 2.3, l.hue.w); }
+fn seaLoss() -> vec3f { return mix(vec3f(0.17, 0.065, 0.035), vec3f(0.095, 0.07, 0.15), bog()) * 0.72 + 0.016; }
+fn seaTint() -> vec3f { return mix(vec3f(0.75, 1.0, 1.0), vec3f(1.05, 1.0, 0.62), bog()); }
+// 隔着水看东西：红色先没了，远处越来越蓝。整体变暗由雾来算，这里只管颜色
+fn dyed(far : f32) -> vec3f { let k = exp(-seaLoss() * min(far, 48.0) * 0.5); return k / max(lum(k), 0.00001); }
+// 水里散开的阳光：朝阳和晚霞的红光本来就传不远，颜色收一收，不然整片水发黄发脏
+fn beamIn() -> vec3f { let b = textureLoad(lampTex, vec2i(0, 0), 0).rgb; return mix(vec3f(lum(b)) * vec3f(0.85, 1.0, 1.15), b, 0.35 + 0.65 * smoothstep(0.1, 0.5, l.light.y)); }
+// 朝一个方向一直看到底，水是什么颜色
+fn abyss(d : vec3f, sky : f32) -> vec3f {
+  let loss = seaLoss();
+  let mean = textureLoad(lampTex, vec2i(8, 0), 0).rgb; let beam = beamIn();
+  return (mean * 0.45 + beam * 0.55 * lobe(dot(d, l.light.xyz), 0.35)) * sky * sky * 0.016 / (loss * (1.0 + 0.5 * max(-d.y, 0.0))) * seaTint() * 1.35;
+}
+// 水面把阳光聚成一条条晃动的亮纹。depth = 在水下多深（顺着阳光量）
+fn caustic(at : vec2f, depth : f32) -> f32 {
+  // 两张反着走的噪声，数值相等的地方连成网状的亮线
+  let t = u.camPos.w;
+  let a = textureSampleLevel(mottle, wrapS, at / 22.0 + vec2f(t * 0.011, t * 0.007), 0.0).r;
+  let b = textureSampleLevel(mottle, wrapS, at / 17.0 - vec2f(t * 0.009, t * 0.012) + 0.37, 0.0).g;
+  let k = clamp(1.0 - abs(a - b) * 7.0, 0.0, 1.0);
+  var c = 0.6 + 3.0 * k * k * k;
+  if (TIER >= 2) {
+    let count = select(2, 3, TIER >= 3);
     let h = 0.22;
-    let mid = heave(s, 3);
-    let bulge = (heave(s + vec2f(h, 0.0), 3) + heave(s - vec2f(h, 0.0), 3) + heave(s + vec2f(0.0, h), 3) + heave(s - vec2f(0.0, h), 3) - 4.0 * mid) / (h * h);
-    let focus = 1.0 / max(abs(1.0 + bulge * 0.05 * min(t, 4.0)), 0.16);
-    c *= mix(1.0, clamp(focus * focus, 0.25, 7.0) * 0.72, clamp(t * 1.5, 0.0, 1.0) * clamp(l.light.y * 3.0, 0.0, 1.0));
+    let bulge = (heave(at + vec2f(h, 0.0), count) + heave(at - vec2f(h, 0.0), count) + heave(at + vec2f(0.0, h), count) + heave(at - vec2f(0.0, h), count) - 4.0 * heave(at, count)) / (h * h);
+    let focus = 1.0 / max(abs(1.0 + bulge * 0.05 * min(depth, 4.0)), 0.16);
+    c = mix(c, clamp(focus * focus, 0.25, 7.0) * 0.72, 0.5);   // 高、极致：再加上跟着水面波纹走的
   }
-  return c;
+  return mix(1.0, c, clamp(depth * 1.5, 0.0, 1.0) * clamp(l.light.y * 3.0, 0.0, 1.0) * exp(-depth * 0.03));
+}
+// 这一点顺着阳光往上，要穿过多少水。低、中两档没有水面的图，镜头在水里时按头顶的水面算
+fn soaked(rel : vec3f) -> f32 {
+  let under = l.eye.z > 0.0;
+  if (TIER >= 2) {
+    let p = (l.shade * vec4f(rel, 1.0)).xyz;
+    if (l.light.y > 0.0 && max(abs(p.x), abs(p.y)) < 0.97) { return max((p.z - textureLoad(wetTex, vec2i(shadeUv(p.xy) * vec2f(textureDimensions(wetTex))), 0)) * SHADE_DEEP, 0.0); }
+  }
+  return select(0.0, max(l.eye.z - rel.y, 0.0) / max(l.light.y, 0.3), under);
+}
+fn sunk(rel : vec3f, t : f32) -> vec3f {   // 照到水下的阳光：越深越暗越蓝，还有光斑
+  if (t < 0.04) { return vec3f(1.0); }
+  return exp(-WATER_LOSS * min(t, 40.0) * 0.4) * caustic(rel.xz + l.light.xz * t + u.camPos.xz, t);
 }
 // 彩色光源：多亮还是看方块光，颜色换成附近那盏灯的；走远了换回普通的暖光
 fn lampsAt(rel : vec3f, n : vec3f, plain : vec3f) -> vec3f {
@@ -2432,7 +2460,7 @@ struct WetCast { @builtin(position) pos : vec4f, @location(0) @interpolate(flat)
   if (z2 < v.pos.z && !isHand(z2)) { px2 = vec2i(uv2 * l.size.xy); }
   let zb = textureLoad(deep, px2, 0);
   let thick = select(48.0, max((ahead(zb) - ahead(v.pos.z)) * length(lookOut(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0))), 0.0), zb > 0.0);
-  let shown = textureLoad(behind, px2, 0).rgb;
+  var shown = textureLoad(behind, px2, 0).rgb;
   let look = -d;
   let nv = clamp(dot(n, look), 0.0, 1.0);
   let beam = textureLoad(lampTex, vec2i(0, 0), 0).rgb * select(1.0, 0.0, nether);
@@ -2446,20 +2474,50 @@ struct WetCast { @builtin(position) pos : vec4f, @location(0) @interpolate(flat)
   if (under) {
     let c2 = 1.0 - 1.777 * (1.0 - nv * nv);   // 斜着往上看，水面像镜子
     f = select(mirror(vec3f(0.02), sqrt(max(c2, 0.0))).r, 1.0, c2 <= 0.0);
-    seen = (around(vec3f(0.0, 1.0, 0.0)) * 0.1 + beam * 0.03) * vec3f(0.16, 0.5, 0.62) * sky;
+    seen = abyss(r, sky);
+    if (!level && back <= 0.0) { shown = nightSight(skyFar(d, true), 1.0, 0.0); }
+    if (level && f < 0.995) {   // 头顶的圆窗：光在水面拐弯，整片天和岸上的东西都挤在这个圆里
+      let out_ = refract(d, n, 1.333);
+      let t = normalize(vec3f(out_.x, max(out_.y, 0.004), out_.z));
+      let open = select(ramp(0.7, 0.93, sky), 1.0, back <= 0.0);
+      var above = mix(shown, nightSight(skyFar(t, true), 1.0, 0.0), select(open, select(0.0, 1.0, back <= 0.0), TIER < 2));
+      if (TIER >= 2) {
+        let hit = trace(rel + vec3f(0.0, 0.05, 0.0), t, g, 20);
+        if (hit.z > 0.0) { let q = vec2i(hit.xy * l.size.xy); if (relAt(q, textureLoad(deep, q, 0)).y > rel.y - 0.3) { above = mix(above, textureLoad(behind, q, 0).rgb, hit.z); } }
+      }
+      shown = above;
+    }
   } else { seen = select(skyAt(normalize(vec3f(r.x, max(r.y, 0.004), r.z)), false), NETHER * 0.09, nether) * sky * sky; }
-  if (TIER >= 2 && f > 0.01) { let t = trace(rel + n0 * 0.02, r, g, select(20, 28, TIER >= 3)); if (t.z > 0.0) { seen = mix(seen, textureLoad(behind, vec2i(t.xy * l.size.xy), 0).rgb, t.z); } }
+  if (TIER >= 2 && f > 0.01) {
+    let t = trace(rel + n0 * 0.02, r, g, select(20, 28, TIER >= 3));
+    if (t.z > 0.0) {
+      let q = vec2i(t.xy * l.size.xy);
+      var c = textureLoad(behind, q, 0).rgb; var sure = t.z;
+      if (under) {   // 照出来的是水里的东西：中间隔着水，越远越淡
+        let p = relAt(q, textureLoad(deep, q, 0));
+        let keep = lum(exp(-seaLoss() * length(p - rel)));
+        c = mix(seen, c, keep);
+        sure *= smoothstep(0.1, -0.1, p.y - rel.y);
+      }
+      seen = mix(seen, c, sure);
+    }
+  }
+  if (TIER < 2 && !under && !nether && level) {   // 低、中两档的水底光斑：隔着水面看下去时加上
+    let p = rel + d * thick; let deep_ = thick * abs(d.y) / max(l.light.y, 0.3);
+    shown *= mix(1.0, caustic(p.xz + l.light.xz * deep_ + u.camPos.xz, deep_), lit * cover * 0.7 * step(0.0001, zb));
+  }
   // 水里：吸收红光，散射一点阳光和天光
   let tint = toLinear(v.tint * vec3f(0.25, 0.46, 0.89));   // 生物群系的水色
   let loss = max(WATER_LOSS + (vec3f(0.05, 0.18, 0.77) - tint) * 0.16, vec3f(0.02));
   let way = select(max(thick, 1.0 - 0.4 * sky), 0.0, under);
   let keep = exp(-loss * way);
   let glow = (beam * cover * lit * (0.7 * lobe(dot(d, l.light.xyz), 0.45) + 0.3 / (4.0 * PI)) + around(vec3f(0.0, 1.0, 0.0)) / (4.0 * PI) * sky * sky + FIRE * 3.0 * block * block / (4.0 * PI)) * (1.0 - keep) * 0.021 / (loss + 0.021) * 2.1;
-  var out = shown * keep + glow;
+  var out = shown * keep + select(glow, vec3f(0.0), under);
   let shore = pow(clamp(1.0 - 2.0 * thick * max(abs(d.y), 0.05), 0.0, 1.0), 3.0) * select(0.0, 1.0, level && !under);
   out += shore * 0.028 * (around(vec3f(0.0, 1.0, 0.0)) * sky * sky + beam * lit * cover * 0.6 + FIRE * 3.0 * block * block) / PI;
   out = out * (1.0 - f) + seen * f;
   if (!under) { out += beam * cover * lit * (1.0 - l.wet.x) * glint(n, look, 0.07, vec3f(0.02)); }   // 下雨时太阳在云后面，没有高光
+  if (under) { out *= dyed(dist); }
   if (!nether && !under) { out = edgeFog(out, rel, d); }
   return vec4f(out, 1.0);
 }
@@ -2584,7 +2642,7 @@ fn rainbow(d : vec3f) -> vec3f {
   let a0 = (l.shade * vec4f(0.0, 0.0, 0.0, 1.0)).xyz;
   let a1 = (l.shade * vec4f(d, 1.0)).xyz - a0;
   if (u.fog.w > 0.5) {   // 水下：光从水面往下一束一束的
-    let loss = vec3f(0.17, 0.065, 0.035) + 0.022;
+    let loss = seaLoss(); let sun_ = beamIn();
     let long = min(far, 56.0);
     let count = select(select(18, 12, TIER < 2), 8, TIER < 1);
     let step_ = long / f32(count);
@@ -2593,17 +2651,20 @@ fn rainbow(d : vec3f) -> vec3f {
     for (var i = 0; i < count; i++) {
       let t = (f32(i) + g) * step_;
       let p = a0 + a1 * t;
-      var lit = 1.0; var depth_ = max(66.0 - (u.camPos.y + d.y * t), 1.0) * 0.6;
+      var lit = 1.0; var depth_ = max(l.eye.z - d.y * t, 0.0) / max(l.light.y, 0.3);
       if (TIER >= 1 && l.wet.w < 0.5 && max(abs(p.x), abs(p.y)) < 0.98) {
         lit = select(0.0, 1.0, textureLoad(shadeTex, vec2i(shadeUv(p.xy) * l.jit.z), 0) >= p.z);
         if (TIER >= 2) { depth_ = clamp((p.z - textureLoad(wetTex, vec2i(shadeUv(p.xy) * vec2f(textureDimensions(wetTex))), 0)) * SHADE_DEEP, 0.0, 60.0); }
       }
       let s = (d * t).xz + u.camPos.xz + l.light.xz / max(l.light.y, 0.2) * depth_;
       let rays = ramp(0.42, 0.62, textureSampleLevel(mottle, wrapS, s / 48.0 + u.camPos.w * 0.006, 0.0).r * 0.65 + textureSampleLevel(mottle, wrapS, s / 24.0 - u.camPos.w * 0.008, 0.0).b * 0.35) * 1.5 + 0.2;
-      sum += left * (beam * lit * rays * exp(-loss * depth_ * 0.6) * (0.55 * lobe(c, 0.55) + 0.45 * lobe(c, 0.1)) * 2.2 + mean * 0.55 * l.eye.x * exp(-loss * max(66.0 - (u.camPos.y + d.y * t), 0.0) * 0.5));
+      sum += left * (sun_ * lit * rays * exp(-loss * depth_ * 0.6) * (0.55 * lobe(c, 0.55) + 0.45 * lobe(c, 0.1)) * 2.2 + mean * 0.45 * l.eye.x * exp(-loss * max(l.eye.z - d.y * t, 0.0) * 0.5));
       left *= gone;
     }
-    return vec4f(sum * (1.0 - gone) * 0.022 / loss * vec3f(0.75, 1.0, 1.0) * 1.35, lum(left));
+    // 灯火把旁边的水照亮
+    var fire = lampMist(d, far, g) * 0.03;
+    if (TIER < 3 || l.more.w < 0.5) { let b = textureLoad(sheetB, px, 0).w * step(0.0000001, z); fire = FIRE * (b * b * (1.0 - exp(-far * 0.3)) * 0.9 * exp(-far * 0.07) + l.eye.y * l.eye.y * l.eye.y * 0.15); }
+    return vec4f(sum * (1.0 - gone) * 0.016 / loss * seaTint() * 1.35 + fire * vec3f(0.7, 1.0, 1.0), lum(left));
   }
   if (l.wet.w > 0.5) {   // 下界：发红的浓雾
     let keep = exp(-min(far, 400.0) * 0.011);
@@ -12552,7 +12613,10 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     d.set([jx, jy, o.size.shade, o.size.far], 80);
     d.set([o.fit.W, o.fit.H, 1 / o.fit.W, 1 / o.fit.H], 116);
     d.set([wetness, o.damp, flash, dim ? 1 : 0], 84);
-    d.set([...o.eye, cam[1] - 63, MOON_BRIGHT[daylight.moon & 7]], 88);
+    let head = 0;   // 在水里：往上数到水面
+    if (within === WATER) { const x = Math.floor(cam[0]), z = Math.floor(cam[2]); let y = Math.floor(cam[1]); for (let i = 0; i < 64 && kindOf(blockAt(x, y + 1, z)) === WATER; i++) y++; head = Math.max(0.05, y + 0.89 - cam[1]); }
+    o.head = head && o.head && !fresh ? o.head + (head - o.head) * (1 - Math.exp(-dt * 8)) : head;
+    d.set([...o.eye, o.head, MOON_BRIGHT[daylight.moon & 7]], 88);
     // 云：每天多少不一样，下雨时布满
     const days = dayTime / 24000, luck = d => (Math.sin(d * 12.9898 + 4.1) * 43758.5453 % 1 + 1) % 1, turnOver = Math.max(0, Math.min(1, (days % 1 - 0.7) / 0.3));
     const mood = luck(Math.floor(days)) + (luck(Math.floor(days) + 1) - luck(Math.floor(days))) * turnOver * turnOver * (3 - 2 * turnOver), drift = (renderSnapshot.clock + part) / 20;
