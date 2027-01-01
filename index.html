@@ -11214,7 +11214,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   function itemMesh(b) {
     const quads = itemQuads[b];
     let m = itemMeshes.get(b);
-    if (m?.quads === quads) return m;
+    if (m && m.quads === quads) return m;
     m?.buf?.destroy();
     m = { quads, n: 0, buf: null }; itemMeshes.set(b, m);
     if (!quads?.length) return m;
@@ -13071,7 +13071,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     };
     setMobTextures(img);
     setTextures(blocks.map(k => k === "side" ? new ImageData(grassy, size, size) : image[k]), size, whole(img.skin), whole(img.sun), whole(img.clouds), await fluidFrames(img, found, custom));
-    itemQuads = Object.fromEntries([...FLATS.map(b => [b, extrude(img[plantKey(b)])]), ...[STAIR, STAIR + 40, STAIR + 80, STAIR + 256, GATE, BUTTON, PLATE, PLATE + 256, SNOW, FENCE, ...WOOL.map((_, i) => BED + i * 16)].map(b => [b, modelQuads(b)])]);
+    itemQuads = Object.fromEntries([...FLATS.map(b => [b, extrude(img[plantKey(b)])]), ...[STAIR, STAIR + 40, STAIR + 80, STAIR + 256, GATE, TRAP, BUTTON, PLATE, PLATE + 256, SNOW, FENCE, ...WOOL.map((_, i) => BED + i * 16)].map(b => [b, modelQuads(b)])]);
     usePack = 1;
 
     const asCanvas = k => { const [c, g] = canvas2d(size); g.putImageData(image[k], 0, 0); return c; };
