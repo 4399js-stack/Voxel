@@ -12434,7 +12434,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   // 找不到的（刚出现的）就当没动
   const pasts = { was: new Map(), wasMarks: new Int32Array(0), store: {}, flat: new Map() };
   function pastUpload(name, data, length) {
-    const s = pasts.store[name];
+    const s = pastStore(name, 0);
     if (length) { fitPlain(s, length * 4); device.queue.writeBuffer(s.buf, 0, data, 0, length); }
     return s.buf;
   }
