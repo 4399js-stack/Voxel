@@ -968,6 +968,11 @@ struct Lux {
   box   : vec4f,     // 彩色光源那一块的中心（相对镜头），w = 曝光
   full  : vec4f,     // 最后画面的宽高和倒数；低档里面先用小一些的画面算
   cast_ : mat4x4f,   // 正在画的那张阴影图用的摆放（shade 是已经画好、正在用的那张）
+  hue   : vec4f,     // 远处的空气偏什么颜色，每种群系不一样；w = 薄雾是平常的几倍
+  scene : vec4f,     // 沙尘暴多大，在不在洞里，彩虹多亮，水面起伏多高（格）
+  high  : vec4f,     // 远处高耸的积云、鱼鳞云、夜光云、极光各有多少
+  glowA : vec4f,     // 极光下面的颜色，w = 1 时天上有东西要画（云或者极光）
+  glowB : vec4f,     // 极光上面的颜色
 };
 @group(1) @binding(0) var<uniform> l : Lux;
 override HAND : bool = false;   // 第一人称的手：跟着镜头走
@@ -1517,7 +1522,7 @@ fn cloudMarch(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
   let near0 = select(max(min(a, b), 0.0), 0.0, inside);
   let far0 = min(max(a, b), near0 + 900.0);
   if (far0 <= 0.0 || near0 > 7000.0) { return Haze(vec3f(0.0), 1.0); }
-  let count = select(select(36, 28, TIER < 3), select(20, 14, TIER < 1), TIER < 2);
+  let count = select(select(36, 28, TIER < 3), 22, TIER < 2);
   let long = (far0 - near0) / f32(count);
   let toward = l.light.xyz;
   let c = dot(d, toward);
@@ -1528,18 +1533,31 @@ fn cloudMarch(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
   var left = 1.0;
   var where_ = 0.0;
   var weight = 0.0;
-  for (var i = 0; i < count; i++) {
-    let t = near0 + (f32(i) + jitter) * long;
+  // 先大步找，碰到云退回来改成小步，云边才不会毛
+  let big = long * 1.7; let small = long * 0.6;
+  var t = near0 + big * jitter; var close = false; var missed = 0;
+  for (var i = 0; i < count * 2; i++) {
+    if (t > far0) { break; }
     let p = eye + d * t;
-    let thick = cloudThick(p, true);
-    if (thick <= 0.0) { continue; }
+    let thick = cloudThick(p, close);   // 大步找的时候看没有被蚀掉边的整块，薄边才不会漏掉
+    if (!close) {
+      if (thick > 0.0) { close = true; missed = 0; t = max(t - big + small * (0.5 + jitter), near0); } else { t += big; }
+      continue;
+    }
+    if (thick <= 0.0) {
+      missed++;
+      if (missed > 3) { close = false; }
+      t += small;
+      continue;
+    }
+    missed = 0;
     // 往太阳那边走几步，看有多厚
     var deep = 0.0;
     var reach = 5.0;
     var q = p;
     for (var k = 0; k < select(5, 4, TIER < 2); k++) { q += toward * reach; deep += cloudThick(q, k < 2) * reach; reach *= 1.9; }
     let low = (p.y - CLOUD_LOW) / CLOUD_TALL;
-    let gone = exp(-thick * CLOUD_LOSS * long);
+    let gone = exp(-thick * CLOUD_LOSS * small);
     // 光在云里来回弹：每弹一次弱一半，也散得更开
     var lit = 0.0;
     var amount = 1.0;
@@ -1554,6 +1572,7 @@ fn cloudMarch(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
     where_ += t * left * (1.0 - gone); weight += left * (1.0 - gone);
     left *= gone;
     if (left < 0.02) { left = 0.0; break; }
+    t += small;
   }
   if (weight > 0.0) {   // 越远越融进天空
     let fade = exp(-where_ / weight / 2600.0);
@@ -1574,14 +1593,182 @@ fn wisps(eye : vec3f, d : vec3f) -> Haze {
   let above = textureLoad(lampTex, vec2i(10, 0), 0).rgb / PI;
   return Haze((direct * (0.8 * lobe(c, 0.7) + 0.35 * lobe(c, 0.0)) * 1.6 + above * 0.7) * t, 1.0 - t);
 }
-// 云图：每一点是一个方向，每帧只画十六分之一
+// 鱼鳞云：高空里一小块一小块排成片
+fn scales(eye : vec3f, d : vec3f) -> Haze {
+  if (d.y < 0.03 || l.high.y < 0.01) { return Haze(vec3f(0.0), 1.0); }
+  let p = eye.xz + d.xz * ((440.0 - eye.y) / d.y) + l.cloud.yz;
+  let wide = textureSampleLevel(mottle, wrapS, p / 3072.0 + 0.61, 0.0);
+  let where_ = ramp(0.66 - 0.24 * l.high.y, 0.86 - 0.24 * l.high.y, wide.r * 0.75 + wide.b * 0.25);
+  if (where_ <= 0.0) { return Haze(vec3f(0.0), 1.0); }
+  let skew = (textureSampleLevel(mottle, wrapS, p / 768.0, 0.0).rb - 0.5) * 90.0;
+  let q = p + skew;
+  let grainy = textureSampleLevel(mottle, wrapS, q * vec2f(1.0, 1.5) / 192.0, 0.0).g;
+  let bulk = where_ * ramp(0.34, 0.72, grainy + 0.16 * where_ - 0.05);
+  let toward = textureSampleLevel(mottle, wrapS, (q + l.light.xz * 9.0) * vec2f(1.0, 1.5) / 192.0, 0.0).g;
+  let t = bulk * 0.82 * ramp(0.03, 0.14, d.y);
+  let c = dot(d, l.light.xyz);
+  let direct = textureLoad(lampTex, vec2i(1, 0), 0).rgb;
+  let above = textureLoad(lampTex, vec2i(10, 0), 0).rgb / PI;
+  let lit = exp(-bulk * 1.1 - max(toward - grainy, 0.0) * 5.0);
+  return Haze((direct * lit * (0.75 * lobe(c, 0.6) + 0.45 * lobe(c, 0.0)) * 3.4 + above * 0.85) * t, 1.0 - t);
+}
+// 远处高耸的积云：一座座往上堆，离得很远，只在天边看得到
+const HEAP_LOW = 215.0;
+const HEAP_TALL = 1300.0;
+const HEAP_NEAR = 2500.0;
+const HEAP_FAR = 7000.0;
+fn heapAt(p : vec3f, fuzzy : i32) -> f32 {
+  let h = (p.y - HEAP_LOW) / HEAP_TALL;
+  if (h <= 0.0 || h >= 1.0) { return 0.0; }
+  let q = p.xz + l.cloud.yz;
+  let a = textureSampleLevel(mottle, wrapS, q / 6144.0 + 0.23, 0.0);
+  let b = textureSampleLevel(mottle, wrapS, q / 3072.0 + 0.71, 0.0);
+  // 0 边上 1 正中。离得近的慢慢散掉，不然会看到一刀切开的面
+  let m = ramp(0.64 - 0.16 * l.high.x, 0.88 - 0.16 * l.high.x, a.r * 0.8 + b.r * 0.2) - 1.0 + ramp(HEAP_NEAR, HEAP_NEAR + 1100.0, length(p.xz - u.camPos.xz));
+  if (m <= 0.0) { return 0.0; }
+  // 一团团圆滚滚的云头叠在一起，越往上越少
+  let s = vec3f(q.x, p.y - u.camPos.w * 1.2, q.y);
+  let lump = textureSampleLevel(puff, wrapS, s / 1536.0, 0.0).r;
+  let inn = sqrt(m);
+  var d = inn * 1.3 + (lump - 0.62) * 1.35 + (b.g - 0.45) * 0.5 - h * (1.15 + 2.6 * (1.0 - inn)) - 0.2;
+  d *= smoothstep(0.0, 0.03, h);
+  if (d <= 0.0) { return 0.0; }
+  if (fuzzy > 0) {
+    d -= (1.0 - textureSampleLevel(puff, wrapS, s / 512.0, 0.0).r) * 0.34;
+    if (fuzzy > 1 && d > 0.0) { d -= (1.0 - textureSampleLevel(puff, wrapS, s / 256.0, 0.0).g) * 0.14; }
+  }
+  return clamp(d * 6.0, 0.0, 1.0);
+}
+fn heaps(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
+  let flat_ = length(d.xz);
+  if (l.high.x < 0.01 || d.y < 0.004 || flat_ < 0.3) { return Haze(vec3f(0.0), 1.0); }
+  let from_ = max(HEAP_NEAR / flat_, (HEAP_LOW - eye.y) / d.y);
+  let to = min(HEAP_FAR / flat_, (HEAP_LOW + HEAP_TALL - eye.y) / d.y);
+  if (to <= from_) { return Haze(vec3f(0.0), 1.0); }
+  let toward = l.light.xyz;
+  let c = dot(d, toward);
+  let direct = textureLoad(lampTex, vec2i(1, 0), 0).rgb;
+  let above = textureLoad(lampTex, vec2i(10, 0), 0).rgb / PI;
+  let beneath = textureLoad(lampTex, vec2i(5, 0), 0).rgb / PI;
+  // 先大步找，碰到云退回来改成小步
+  let big = 130.0; let small = 34.0;
+  var t = from_ + big * jitter; var close = false; var missed = 0;
+  var sum = vec3f(0.0); var left = 1.0; var where_ = 0.0; var weight = 0.0;
+  for (var i = 0; i < 84; i++) {
+    if (t > to) { break; }
+    let p = eye + d * t;
+    let thick = heapAt(p, select(0, select(2, 1, TIER < 1), close));
+    if (!close) {
+      if (thick > 0.0) { close = true; missed = 0; t = max(t - big + small * (0.5 + jitter), from_); } else { t += big; }
+      continue;
+    }
+    if (thick <= 0.0) {
+      missed++;
+      if (missed > 5) { close = false; }
+      t += small;
+      continue;
+    }
+    missed = 0;
+    var deep = 0.0; var reach = 34.0; var q = p;
+    for (var k = 0; k < 4; k++) { q += toward * reach; deep += heapAt(q, select(0, 1, k < 2)) * reach; reach *= 2.1; }
+    let gone = exp(-thick * 0.02 * small);
+    var lit = 0.0; var amount = 1.0; var spread = 1.0;
+    for (var k = 0; k < 4; k++) {
+      lit += amount * exp(-deep * 0.019 * spread) * (0.7 * lobe(c, 0.72 * spread) + 0.3 * lobe(c, -0.22 * spread));
+      amount *= 0.6; spread *= 0.42;
+    }
+    let low = clamp((p.y - HEAP_LOW) / HEAP_TALL * 1.6, 0.0, 1.0);
+    let here = direct * lit * 4.2 * mix(1.0 - exp(-thick * 4.0 - 0.3), 1.0, 0.5 + 0.5 * c) + mix(beneath, above, 0.3 + 0.7 * low) * 0.9;
+    sum += left * here * (1.0 - gone);
+    where_ += t * left * (1.0 - gone); weight += left * (1.0 - gone);
+    left *= gone;
+    if (left < 0.03) { left = 0.0; break; }
+    t += small;
+  }
+  if (weight > 0.0) { sum = mix(skyGlow(vec3f(d.x, max(d.y, 0.02), d.z)) * (1.0 - left), sum, exp(-where_ / weight / 9000.0) * (1.0 - ramp(0.55, 1.0, where_ / weight * flat_ / HEAP_FAR))); }
+  return Haze(sum, left);
+}
+// 夜光云：比所有的云都高得多，太阳落山以后还照得到，发银蓝色的光
+fn silver(d : vec3f) -> vec3f {
+  if (l.high.z < 0.01 || d.y < 0.015) { return vec3f(0.0); }
+  let p = d.xz / (d.y + 0.14);
+  let t = u.camPos.w * 0.00022;
+  let skew = (textureSampleLevel(mottle, wrapS, p * 0.045 + t, 0.0).rb - 0.5) * 0.55;
+  let a = textureSampleLevel(mottle, wrapS, p * vec2f(0.055, 0.15) + skew * 0.35 + vec2f(t, 0.31), 0.0);
+  let b = textureSampleLevel(mottle, wrapS, (p + skew) * vec2f(0.24, 0.62) - vec2f(0.0, t * 3.0), 0.0);
+  let lines = 0.55 + 0.45 * sin((p.x * 0.35 + p.y + skew.x * 5.0) * 26.0 + a.b * 11.0);
+  let veil = ramp(0.46, 0.84, a.r) * (0.35 + 0.65 * lines) * (0.5 + b.r) + 0.5 * ramp(0.62, 0.9, b.b) * ramp(0.4, 0.7, a.r);
+  let side = dot(normalize(d.xz + vec2f(0.00001, 0.0)), normalize(l.sun.xz + vec2f(0.00001, 0.0)));   // 靠近太阳落下去的那一边
+  return vec3f(0.16, 0.31, 0.45) * veil * l.high.z * smoothstep(-0.35, 0.85, side) * smoothstep(0.015, 0.1, d.y) * (1.0 - smoothstep(0.22, 0.6, d.y));
+}
+// 极光：很高的地方一道道竖着的光幕，弯弯曲曲慢慢飘
+fn aurora(d : vec3f, jitter : f32) -> vec3f {
+  if (l.high.w < 0.01 || d.y < 0.03) { return vec3f(0.0); }
+  let count = select(40, 28, TIER < 2);
+  let time = u.camPos.w;
+  var sum = vec3f(0.0);
+  for (var i = 0; i < count; i++) {
+    let h = (f32(i) + jitter) / f32(count);   // 0 光幕下沿 1 顶上
+    let p = d.xz * (1000.0 + 800.0 * h) / (d.y + 0.05);
+    let skew = (textureSampleLevel(mottle, wrapS, p / 14000.0 + time * 0.00013, 0.0).rb - 0.5) * 2600.0;
+    let q = p + skew;
+    let n = textureSampleLevel(mottle, wrapS, q / vec2f(16000.0, 7000.0) + vec2f(time * 0.0001, 0.37), 0.0).r;
+    let away = (fract(n * 2.6 + 0.2) - 0.5) / 0.05;   // 噪声等于某几个值的那几条线，就是光幕经过的地方
+    if (abs(away) > 2.6) { continue; }
+    let rays = textureSampleLevel(mottle, wrapS, q / vec2f(700.0, 2300.0) + vec2f(time * 0.0016, 0.0), 0.0);
+    let streak = ramp(0.25, 0.8, rays.b * 0.6 + rays.r * 0.4);   // 一根根竖着的光
+    let body = exp(-away * away) * (0.16 + 1.9 * streak * streak) * ramp(0.3, 0.6, textureSampleLevel(mottle, wrapS, q / 9000.0 - time * 0.0002, 0.0).b);
+    let fall = smoothstep(0.0, 0.04, h) * (1.0 - h) * (1.0 - h) * (1.0 - h) * (1.0 + 2.0 * exp(-h * 14.0));
+    sum += mix(l.glowA.rgb, l.glowB.rgb, smoothstep(0.08, 0.6, h)) * body * fall;
+  }
+  return sum / f32(count) * l.high.w * 2.4 * smoothstep(0.05, 0.3, d.y);
+}
+// 空中的一点有没有被云挡住。云的边上碎碎的，漏下来的光才分得出一道一道；太远了分不出来（fine_ = 0）
+fn gapAt(p : vec3f, fine_ : f32) -> f32 {
+  let up = (CLOUD_LOW + 30.0 - p.y) / max(l.light.y, 0.08);
+  if (up <= 0.0) { return 1.0; }
+  let s = p.xz + l.light.xz * up;
+  let base = cloudBase(s);
+  let edge = 1.0 - l.cloud.x;
+  let small = textureSampleLevel(mottle, wrapS, (s + l.cloud.yz) / 512.0 + 0.13, 0.0).b;
+  return exp(-ramp(edge, edge + 0.3, base) * 4.5) * mix(1.0, mix(0.55, 1.2 * ramp(0.38, 0.6, small), fine_), ramp(edge - 0.2, edge + 0.02, base));
+}
+// 云缝里漏下来的光：从镜头到云底这一段空气，没被云挡住的地方被照亮
+fn slits(eye : vec3f, d : vec3f) -> Haze {
+  if (eye.y > CLOUD_LOW - 10.0 || d.y < 0.004) { return Haze(vec3f(0.0), 1.0); }
+  let far = min((CLOUD_LOW - eye.y) / d.y, 1600.0);
+  let count = select(36, 24, TIER < 1);
+  let long = far / f32(count);
+  var sum = 0.0; var all = 0.0;
+  for (var i = 0; i < count; i++) {
+    let t = (f32(i) + 0.5) * long;
+    let p = eye + d * t;
+    let air = exp2(-max(p.y - 80.0, 0.0) / 60.0);
+    sum += air * gapAt(p, 1.0 - 0.9 * ramp(250.0, 1000.0, t)); all += air;
+  }
+  let c = dot(d, l.light.xyz);
+  let beam = textureLoad(lampTex, vec2i(1, 0), 0).rgb;
+  let near_ = ramp(-0.25, 0.75, c);   // 朝着太阳那边看最明显
+  let dull = 0.0015 * mix(0.3, 1.0, l.light.w) * (1.0 - l.wet.x) * mix(0.2, 1.0, near_);   // 在云影里的那些地方没有光，比旁边暗
+  return Haze(beam * sum * long * 0.0007 * (0.8 * lobe(c, 0.6) + 0.2 * lobe(c, 0.1)) * 1.6 * near_, exp(-long * ((all - sum) * dull + all * 0.0002)));
+}
+// 天上的东西画成一张图：每一点是一个方向，每帧只画十六分之一。从远到近一层层盖上去
+fn drape(far : vec4f, near : Haze) -> vec4f { return vec4f(near.light + near.left * far.rgb, near.left * far.a); }
 @fragment fn lfDome(v : Sky) -> @location(0) vec4f {
-  let d = unfold(v.ndc * vec2f(0.5, -0.5) + 0.5).xzy;
+  var d = unfold(v.ndc * vec2f(0.5, -0.5) + 0.5).xzy;
   let eye = u.camPos.xyz;
+  if (eye.y < CLOUD_LOW - 20.0) { d = normalize(vec3f(d.x, max(d.y, 0.006), d.z)); }   // 在云下面：地平线以下和地平线上一样，交界处才没有锯齿
   let slope = vec3f(d.x, select(min(d.y, -0.004), max(d.y, 0.004), d.y >= 0.0), d.z);
-  let high = wisps(eye, d);
-  let low = cloudMarch(eye, slope, fract(52.9829189 * fract(dot(v.pos.xy, vec2f(0.06711056, 0.00583715)))));
-  return vec4f(low.light + low.left * high.light, low.left * high.left);
+  let jitter = fract(52.9829189 * fract(dot(v.pos.xy, vec2f(0.06711056, 0.00583715))) + floor(l.walk.w / 16.0) * 0.618034);   // 每一张错开一点，前后几张平均
+  var sky = vec4f((aurora(d, jitter) + silver(d)) * (1.0 - l.wet.x), 1.0);
+  if (l.cloud.w > 0.5) {
+    sky = drape(sky, wisps(eye, d));
+    sky = drape(sky, scales(eye, d));
+    sky = drape(sky, heaps(eye, d, jitter));
+    sky = drape(sky, cloudMarch(eye, slope, jitter));
+    sky = drape(sky, slits(eye, d));
+  }
+  return sky;
 }
 fn shifted(d : vec3f, moved : vec3f) -> vec3f {
   let gap = CLOUD_LOW + 45.0 - u.camPos.y;
@@ -1589,7 +1776,7 @@ fn shifted(d : vec3f, moved : vec3f) -> vec3f {
   return normalize(d * t + moved);
 }
 fn domeAt(d : vec3f) -> vec4f {
-  if (l.cloud.w < 0.5) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+  if (l.glowA.w < 0.5) { return vec4f(0.0, 0.0, 0.0, 1.0); }
   let a = textureSampleLevel(domeOld, fine, fold(shifted(d, l.domeA.xyz).xzy), 0.0);
   let b = textureSampleLevel(domeNew, fine, fold(shifted(d, l.domeB.xyz).xzy), 0.0);
   return mix(a, b, l.domeA.w);
@@ -1653,7 +1840,8 @@ fn cloudOver(c : vec3f, rel : vec3f, d : vec3f) -> vec3f {
 @fragment fn lfLamp(v : Sky) -> @location(0) vec4f {
   let k = i32(v.pos.x);
   let bySun = l.light.w > 0.5;
-  let power = select(moonPower(), sunPower(), bySun) * clearAt(0.25, l.light.y);
+  let dusty = mix(vec3f(1.0), vec3f(1.22, 0.88, 0.5), 0.75 * l.scene.x);   // 沙尘暴里什么光都发黄
+  let power = select(moonPower(), sunPower(), bySun) * clearAt(0.25, l.light.y) * dusty;
   let gray = lum(power);
   let beam = mix(power, vec3f(gray), 0.7 * l.wet.x);
   if (k == 0) { return vec4f(beam * ramp(0.0, 0.05, l.light.y) * (1.0 - 0.88 * l.wet.x), 1.0); }
@@ -1681,7 +1869,7 @@ fn cloudOver(c : vec3f, rel : vec3f, d : vec3f) -> vec3f {
   }
   // 黄昏和夜里，照不到的地方也要看得清
   let dusk = (l.sun.y + 0.07) / 0.14;
-  return vec4f(sum * 4.0 * PI / 48.0 * (1.3 + 0.7 * (1.0 - ramp(0.05, 0.55, l.sun.y)) + 0.35 * (1.0 - ramp(-0.16, 0.04, l.sun.y)) + 0.7 * exp(-dusk * dusk)), 1.0);
+  return vec4f(dusty * sum * 4.0 * PI / 48.0 * (1.3 + 0.7 * (1.0 - ramp(0.05, 0.55, l.sun.y)) + 0.35 * (1.0 - ramp(-0.16, 0.04, l.sun.y)) + 0.7 * exp(-dusk * dusk)), 1.0);
 }
 
 // ---- 噪声，打开光影时做一次 ----
@@ -2010,7 +2198,7 @@ fn nightSight(c : vec3f, sky : f32, block : f32) -> vec3f {   // 夜里眼睛分
       light += beam * cover * through * direct;
       // 照不到的地方，也有从附近弹过来的一点
       light += beam * cover * 0.036 * (1.0 - open) * sky * sky * sky * sky * nook;
-      if (gloss.rough < 0.9) { shine += beam * cover * through * open * glint(n, look, gloss.rough, gloss.f0); }
+      if (gloss.rough < 0.9) { shine += beam * cover * through * open * (1.0 - l.wet.x) * glint(n, look, gloss.rough, gloss.f0); }
     }
     light += around(n) * sky * sky * nook * mix(side, 1.0, 0.5) * mix(1.0, 0.75, leafy);
   } else { light += NETHER * (0.85 + 0.35 * n.y) * 2.0 * nook * side; }
@@ -2057,6 +2245,26 @@ fn heave(p : vec2f, count : i32) -> f32 {
     way = vec2f(way.x * -0.737 - way.y * 0.676, way.x * 0.676 + way.y * -0.737);
   }
   return sum * (0.35 + 1.1 * textureSampleLevel(mottle, wrapS, (p + vec2f(t * 0.1)) / 512.0, 0.0).g);
+}
+// 水面真正的起伏：几组长长的波叠起来，顶点跟着上下动。返回高低，和往 x、z 两个方向的坡度。
+// 波的疏密都取 6144 格里整数个，坐标绕回来时接得上
+fn swellAt(p : vec2f) -> vec3f {
+  var ways = array<vec4f, 4>(vec4f(329.0, 246.0, 792.0, 0.42), vec4f(-226.0, 607.0, -993.0, 0.27), vec4f(967.0, -239.0, 1234.0, 0.19), vec4f(-1085.0, -983.0, 1497.0, 0.12));
+  var sum = vec3f(0.0);
+  for (var i = 0; i < 4; i++) {
+    let k = ways[i].xy * 0.0010226538;
+    let a = dot(k, p) + u.camPos.w * ways[i].z * 0.0012271846 + f32(i) * 1.7;
+    sum += vec3f(sin(a), cos(a) * k) * ways[i].w;
+  }
+  return sum * l.scene.w;
+}
+// 只有露在上面的那些角会动：流进下面一格的、贴着底的不动。镜头贴近水面时，脚边那一小圈是平的
+fn lifted(p : vec3f) -> f32 {
+  let part_ = fract(p.y + 0.02);
+  if (part_ < 0.05 || part_ > 0.995) { return 0.0; }
+  let rel = p - u.camPos.xyz;
+  let calm = smoothstep(0.6, 4.5, length(rel.xz));
+  return min(part_ * 1.4, 1.0) * mix(calm, 1.0, smoothstep(0.4, 1.6, abs(rel.y)));
 }
 fn slopeAt(p : vec2f, count : i32) -> vec2f {
   let h = 0.09;
@@ -2108,6 +2316,7 @@ struct Wave {
   @location(3) @interpolate(flat) layer : u32,
   @location(4) @interpolate(flat) kind : u32,   // 0 静水 1 流水 2 传送门 3 冰；加 4 是只画正面
   @location(5) light : vec2f,
+  @location(6) rest : vec3f,   // 没有起伏时的位置
 };
 @vertex fn lvWater(@location(0) p : vec3f, @location(1) uv : vec2f, @location(2) info : u32) -> Wave {
   let v = plainOf(p, uv, info);
@@ -2115,7 +2324,10 @@ struct Wave {
   o.world = v.world; o.uv = v.uv; o.tint = v.tint; o.layer = v.layer;
   o.kind = select(select((info >> 5u) & 1u, 2u, (info & 3u) == 1u), 3u, ((info >> 7u) & 1u) == 1u) | (((info >> 24u) & 1u) << 2u);
   o.light = vec2f(f32((info >> 8u) & 15u), f32((info >> 12u) & 15u)) / 15.0;
-  o.pos = l.view * vec4f(v.world - u.camPos.xyz, 1.0);
+  o.rest = o.world;
+  let up = lifted(o.world);
+  if (up > 0.0) { o.world.y += swellAt(o.world.xz).x * up; }
+  o.pos = l.view * vec4f(o.world - u.camPos.xyz, 1.0);
   return o;
 }
 struct WetCast { @builtin(position) pos : vec4f, @location(0) @interpolate(flat) kind : u32 };
@@ -2128,7 +2340,8 @@ struct WetCast { @builtin(position) pos : vec4f, @location(0) @interpolate(flat)
   let rel = v.world - u.camPos.xyz;
   let dist = length(rel);
   let d = rel / dist;
-  let n0 = facing(v.world);
+  var n0 = facing(v.world);
+  let flat_ = facing(v.rest);
   let uv = v.pos.xy * l.size.zw;
   let back = textureLoad(deep, px, 0);
   let g = grain(v.pos.xy);
@@ -2164,14 +2377,19 @@ struct WetCast { @builtin(position) pos : vec4f, @location(0) @interpolate(flat)
   // 波纹
   let count = select(select(4, 3, TIER < 2), 2, TIER < 1);
   let level = abs(n0.y) > 0.5;
+  if (level) {   // 每一小块都是平的，朝向改成按波浪算，反光才连得起来
+    let s = swellAt(v.rest.xz).yz * exp(-dist * 0.008);
+    n0 = normalize(flat_ * sign(flat_.y) - vec3f(s.x, 0.0, s.y)) * sign(n0.y);
+  }
   var n = n0;
   let calm = smoothstep(0.0, 0.16, abs(dot(n0, d))) * exp(-dist * 0.004);
   if (level) {
     let flat = sign(n0.y);
     let up = n0 * flat;
-    let stream = length(up.xz);
+    let down = flat_.xz * sign(flat_.y);   // 流水往低处去
+    let stream = length(down);
     var at = v.world.xz;
-    if (stream > 0.01) { at -= up.xz / stream * u.camPos.w * 1.4 * clamp(stream * 4.0, 0.0, 1.0); }
+    if (stream > 0.01) { at -= down / stream * u.camPos.w * 1.4 * clamp(stream * 4.0, 0.0, 1.0); }
     if (TIER >= 2 && !under && dist < 40.0) { at += d.xz / max(-d.y, 0.25) * (0.5 - heave(at, 2)) * 0.13; }   // 高的地方挡住低的地方
     let s = slopeAt(at, count) * mix(0.012, 0.05 + 0.07 * l.wet.x, sky) * calm + ripple(v.world.xz) * 0.14 * l.wet.x * sky * calm;
     n = normalize(up - vec3f(s.x, 0.0, s.y)) * flat;
@@ -2217,7 +2435,7 @@ struct WetCast { @builtin(position) pos : vec4f, @location(0) @interpolate(flat)
   let shore = pow(clamp(1.0 - 2.0 * thick * max(abs(d.y), 0.05), 0.0, 1.0), 3.0) * select(0.0, 1.0, level && !under);
   out += shore * 0.028 * (around(vec3f(0.0, 1.0, 0.0)) * sky * sky + beam * lit * cover * 0.6 + FIRE * 3.0 * block * block) / PI;
   out = out * (1.0 - f) + seen * f;
-  if (!under) { out += beam * cover * lit * glint(n, look, 0.07, vec3f(0.02)); }
+  if (!under) { out += beam * cover * lit * (1.0 - l.wet.x) * glint(n, look, 0.07, vec3f(0.02)); }   // 下雨时太阳在云后面，没有高光
   if (!nether && !under) { out = edgeFog(out, rel, d); }
   return vec4f(out, 1.0);
 }
@@ -2288,7 +2506,41 @@ struct WetCast { @builtin(position) pos : vec4f, @location(0) @interpolate(flat)
 @group(2) @binding(9) var veilTex : texture_2d<f32>;
 fn airNow(y : f32) -> vec2f {   // 某个高度的空气：x 让远处发蓝的，y 让太阳周围发亮的雾
   let high = exp2(min((vec2f(93.0, 72.0) - y) / vec2f(34.0, 11.0), vec2f(0.0)));
-  return high * ramp(38.0, 63.0, y) * vec2f(0.00042, l.more.y);
+  return high * ramp(38.0, 63.0, y) * vec2f(0.00042, l.more.y * mix(l.hue.w, 0.8 + 0.2 * l.hue.w, l.wet.x));
+}
+// 沙漠里下雨的时候刮沙尘暴：一团一团贴着地面被风卷着走
+fn sandAt(p : vec3f) -> f32 {
+  let t = u.camPos.w;
+  let q = p.xz + vec2f(t * 8.0, t * 3.0);
+  let a = textureSampleLevel(mottle, wrapS, q / 192.0 + vec2f(0.0, p.y / 150.0), 0.0).r;
+  let b = textureSampleLevel(mottle, wrapS, (q + vec2f(t * 5.0, 0.0)) / 64.0 + vec2f(p.y / 60.0, 0.0), 0.0).b;
+  return l.scene.x * (0.005 + 0.04 * ramp(0.34, 0.8, a * 0.65 + b * 0.35)) * exp2(-max(p.y - 80.0, 0.0) / 30.0);
+}
+// 极致：灯火、熔岩把附近的雾也染上颜色
+fn lampMist(d : vec3f, far : f32, g : f32) -> vec3f {
+  if (TIER < 3 || l.more.w < 0.5) { return vec3f(0.0); }
+  let size = vec3f(textureDimensions(flood));
+  let long = min(far, 46.0);
+  var sum = vec3f(0.0); var t0 = 0.0;
+  for (var i = 0; i < 14; i++) {
+    let t1 = long * pow((f32(i) + 1.0) / 14.0, 1.5);
+    let p = d * mix(t0, t1, g);
+    let q = abs(p - l.box.xyz) / size * 2.0;
+    let c = textureSampleLevel(flood, wrapS, (p + u.camPos.xyz + vec3f(0.0, 64.0, 0.0)) / size, 0.0).rgb;
+    let high = max(c.r, max(c.g, c.b));
+    sum += c * high * (0.25 + high) * (t1 - t0) * (1.0 - smoothstep(0.75, 1.0, max(q.x, max(q.y, q.z))));
+    t0 = t1;
+  }
+  return sum;
+}
+// 彩虹：背对太阳、离那个方向 42 度的一圈，红色在外；再往外还有一圈淡的，颜色反过来
+fn hues(t : f32) -> vec3f {   // 0 紫 1 红
+  let q = vec3f(t) - vec3f(0.84, 0.53, 0.24);
+  return exp(-q * q / vec3f(0.036, 0.030, 0.030)) + vec3f(0.30, 0.0, 0.22) * exp(-(t - 0.04) * (t - 0.04) / 0.012);
+}
+fn rainbow(d : vec3f) -> vec3f {
+  let a = acos(clamp(-dot(d, l.sun.xyz), -1.0, 1.0)) * 57.29578;
+  return hues((a - 40.0) / 2.7) + hues((53.8 - a) / 3.6) * 0.2 + 0.07 * (1.0 - smoothstep(34.0, 41.0, a));
 }
 @fragment fn lfAir(v : Sky) -> @location(0) vec4f {
   let edge = vec2i(l.size.xy) - 1;
@@ -2331,7 +2583,7 @@ fn airNow(y : f32) -> vec2f {   // 某个高度的空气：x 让远处发蓝的�
   }
   if (l.wet.w > 0.5) {   // 下界：发红的浓雾
     let keep = exp(-min(far, 400.0) * 0.011);
-    return vec4f(NETHER * 0.09 * (1.0 - keep), keep);
+    return vec4f(NETHER * 0.09 * (1.0 - keep) + lampMist(d, far, g) * 0.016, keep);
   }
   // 地面上：从镜头往远处走，没被挡住的地方被太阳照亮，就有了光柱
   let long = min(far, 320.0);
@@ -2340,6 +2592,8 @@ fn airNow(y : f32) -> vec2f {   // 某个高度的空气：x 让远处发蓝的�
   let outside = smoothstep(0.0, 0.35, l.eye.x);
   let open = select(mix(max(textureLoad(sheetB, px, 0).z, l.eye.x), outside, ramp(40.0, 110.0, far)), outside, z <= 0.0);
   let cover = cloudShade(d * min(long, 60.0));
+  let damp = l.scene.y * (1.0 - 0.9 * open);   // 洞里薄薄的一层雾，远处看得出深浅
+  let gloom = vec3f(0.50, 0.70, 1.0) * 0.022 * (0.5 + l.more.z) + FIRE * l.eye.y * l.eye.y * 0.05;
   var left = vec3f(1.0); var sum = vec3f(0.0); var t0 = 0.0;
   for (var i = 0; i < count; i++) {
     let t1 = long * pow((f32(i) + 1.0) / f32(count), 1.45);
@@ -2349,20 +2603,28 @@ fn airNow(y : f32) -> vec2f {   // 某个高度的空气：x 让远处发蓝的�
     let at = d * t;
     let air = airNow(u.camPos.y + at.y);
     let puffs = textureSampleLevel(mottle, wrapS, (at.xz + u.camPos.xz) / 384.0 + u.camPos.w * 0.0011, 0.0).g;
-    let blue = vec3f(0.33, 0.68, 1.0) * air.x;
+    let blue = l.hue.rgb * air.x;
     let pale = air.y * (0.35 + 2.1 * puffs * puffs);
-    let loss = blue + pale * 1.05 + 0.0000001;
+    var sand = 0.0;
+    if (l.scene.x > 0.01) { sand = sandAt(at + u.camPos.xyz) * open; }
+    let loss = blue + pale * 1.05 + sand * vec3f(0.85, 1.0, 1.25) + damp * 0.011 + 0.0000001;
     var lit = 1.0;
     if (TIER >= 1) {
       let p = a0 + a1 * t;
       if (max(abs(p.x), abs(p.y)) < 0.98) { lit = select(0.0, 1.0, textureLoad(shadeTex, vec2i(shadeUv(p.xy) * l.jit.z), 0) >= p.z); }
     } else { lit = smoothstep(0.3, 0.9, open); }
     let gone = exp(-loss * step_);
-    let here = beam * cover * lit * (blue / (4.0 * PI) * 2.0 + pale * (0.62 * lobe(c, 0.72) + 0.38 * lobe(c, 0.1)) * 1.9) + mean * (blue + pale) * open * open;
+    var shade = cover;
+    if (TIER >= 2 && l.cloud.w > 0.5) { shade = mix(1.0, gapAt(at + u.camPos.xyz, 1.0), 0.85); }   // 云缝里漏下来的光
+    let dust = sand * vec3f(0.98, 0.78, 0.5);
+    let here = beam * shade * lit * (blue / (4.0 * PI) * 2.0 + pale * (0.62 * lobe(c, 0.72) + 0.38 * lobe(c, 0.1)) * 1.9 + dust * (0.5 * lobe(c, 0.6) + 0.5 / (4.0 * PI)) * 2.4) + mean * (blue + pale + dust * 1.3) * open * open + damp * 0.011 * gloom;
     sum += left * here * (1.0 - gone) / loss;
     left *= gone;
   }
-  return vec4f(sum * (1.0 - 0.15 * l.wet.x), lum(left));
+  sum *= 1.0 - 0.15 * l.wet.x;
+  sum += lampMist(d, far, g) * (0.0055 + 0.009 * damp + 0.012 * l.wet.x * open);
+  if (l.scene.z > 0.005) { sum += rainbow(d) * beam * l.scene.z * 0.045 * smoothstep(60.0, 300.0, far) * smoothstep(-0.12, 0.05, d.y) * open; }
+  return vec4f(sum, lum(left));
 }
 // 把半分辨率的雾放大盖上去：只用深度差不多的那几点，物体边缘才不会发虚
 @fragment fn lfVeil(v : Sky) -> @location(0) vec4f {
@@ -11939,7 +12201,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     step("mask", "lvThin", "fsMask", [{ format: HDR, writeMask: 0 }], { zero: "few", buffers: plainLayout, depth: {} });
     step("crack", "lvCrack", "fsCrack", [{ format: HDR, blend: { color: { srcFactor: "dst", dstFactor: "src" }, alpha: { srcFactor: "zero", dstFactor: "one" } } }], { zero: "all", depth: { depthWriteEnabled: false }, cull: "back" });
     step("flame", "lvThin", "lfFlame", [{ format: HDR, blend: alphaBlend }], { zero: "few", buffers: plainLayout, depth: { depthWriteEnabled: false, depthCompare: "always" } });
-    step("air", "vsSky", "lfAir", [HDR], { one: [0, 1, 2, 7, 11, 12, 13], two: [1, 3] });
+    step("air", "vsSky", "lfAir", [HDR], { one: [0, 1, 2, 7, 11, 12, 13], two: [1, 3, 7] });
     step("veil", "vsSky", "lfVeil", [{ format: HDR, blend: ADD_OVER }], { two: [3, 9] });
     step("steady", "vsSky", "lfSteady", [HDR], { one: [0, 1], two: [3, 5, 10, 12] });
     step("down", "vsSky", "lfDown", [HDR], { one: [0, 1], two: [10] });
@@ -12210,6 +12472,33 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   // 月相 0-7 有多亮：满月、亏凸月……
   const MOON_BRIGHT = [1, 0.86, 0.62, 0.38, 0.22, 0.38, 0.62, 0.86];
+  // 每种群系远处的空气偏什么颜色，薄雾是平常的几倍；后面三个是沙漠、雪地、海各占多少
+  const PLAIN_AIR = [0.33, 0.68, 1, 1, 0, 0, 0], LAND_AIR = { [DESERT]: [0.68, 0.81, 0.98, 0.7, 1, 0, 0], [SAVANNA]: [0.62, 0.79, 0.98, 0.8, 0, 0, 0], [TAIGA]: [0.3, 0.84, 0.98, 1.3, 0, 0, 0], [SWAMP]: [0.66, 1, 0.86, 2.4, 0, 0, 0], [HILLS]: [0.42, 0.72, 1, 0.9, 0, 0, 0],
+    [SNOWY_PLAINS]: [0.52, 0.81, 1, 1.15, 0, 1, 0], [SNOWY_TAIGA]: [0.46, 0.83, 1, 1.3, 0, 1, 0], [FROZEN_RIVER]: [0.52, 0.81, 1, 1.15, 0, 1, 0], 10: [0.33, 0.7, 1, 1.1, 0, 0, 1] };
+  // 极光的几种颜色：下面、上面
+  const AURORAS = [[[0.12, 1, 0.34], [0.3, 0.26, 1]], [[0.06, 0.95, 0.52], [0.1, 0.45, 1]], [[0.16, 1, 0.26], [1, 0.16, 0.42]], [[0.05, 0.86, 0.74], [0.62, 0.18, 1]]];
+  // 慢慢变的那些：在什么群系、沙尘暴、彩虹、水面起伏，还有每天不一样的云和极光
+  function luxScene(o, N) {
+    const { cam, sun, wetness, storm, dt, days, turnOver, luck, fresh } = N, k = s => fresh ? 1 : 1 - Math.exp(-dt / s), key = (cam[0] >> 3) + "," + (cam[2] >> 3) + "," + dim;
+    if (o.landKey !== key) {   // 周围 13 个点取平均，走到两种群系的交界时慢慢变
+      const sum = Array(7).fill(0);
+      for (let i = 0; i < 13; i++) { const r = i ? i < 5 ? 16 : 44 : 0, a = i * 0.785398 * (i < 5 ? 2 : 1), land = LAND_AIR[landAt(cam[0] + Math.cos(a) * r, cam[2] + Math.sin(a) * r)] ?? PLAIN_AIR; land.forEach((v, j) => { sum[j] += v / 13; }); }
+      o.landKey = key; o.landWant = sum;
+    }
+    o.land = fresh ? [...o.landWant] : o.land.map((v, i) => v + (o.landWant[i] - v) * k(5));
+    const [r, g, b, mist, desert, snow, sea] = o.land, night = Math.max(0, Math.min(1, (-sun[1] - 0.08) / 0.16)), ease = t => t * t * (3 - 2 * t);
+    o.sand = fresh ? desert * wetness : o.sand + (desert * wetness - o.sand) * k(4);
+    // 雨停以后一分多钟里看得到彩虹
+    o.bow = fresh ? 0 : Math.max(o.bow - dt / 90, Math.min(1, o.damp * 1.5));
+    const day = Math.floor(days), daily = (salt, more) => { const at = d => Math.max(0, Math.min(1, luck(d * 1.37 + salt) * 1.6 - 0.6 + more)); return at(day) + (at(day + 1) - at(day)) * ease(turnOver); };
+    const show = luck(day * 1.91 + 7.7), [low, top] = AURORAS[Math.floor(luck(day * 2.63 + 3.1) * 4) & 3];
+    const aurora = snow * night * (1 - wetness) * (show > 0.4 ? 0.5 + 0.5 * (show - 0.4) / 0.6 : 0), dusk = Math.max(0, Math.min(1, (-sun[1] - 0.05) / 0.07)) * (1 - Math.max(0, Math.min(1, (-sun[1] - 0.24) / 0.16)));
+    const clouds = video.clouds && !dim;
+    o.data.set([r, g, b, mist,
+      o.sand, Math.max(0, Math.min(1, (63 - cam[1]) / 13)) * (1 - o.eye[0]), dim ? 0 : ease(o.bow) * (1 - wetness) * Math.max(0, Math.min(1, sun[1] * 8)), (0.05 + 0.035 * sea + 0.025 * wetness + 0.02 * storm) * (0.4 + 0.6 * o.eye[0]),
+      clouds ? daily(2.9, 0.1) * (1 - wetness) : 0, clouds ? daily(5.3, 0.15) : 0, clouds ? dusk * (1 - wetness) * (luck(day * 1.13 + 4.9) > 0.45 ? 1 : 0) : 0, dim ? 0 : aurora,
+      ...low, !dim && (clouds || aurora > 0.01) ? 1 : 0, ...top, 0], 136);
+  }
   // 这一帧光影要用的数：太阳在哪、多亮、雾多浓、云多少
   function luxNumbers(o, F) {
     const { cam, r, up, f, th, tw, within, part } = F, d = o.data, w = o.fit.w, h = o.fit.h, near = 0.05;
@@ -12217,21 +12506,22 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const bySun = sun[1] > -0.01, light = (bySun ? sun : sun.map(v => -v)), axis = [0, -tilt[1], tilt[0]], across = [light[1] * axis[2] - light[2] * axis[1], light[2] * axis[0] - light[0] * axis[2], light[0] * axis[1] - light[1] * axis[0]];
     const [jx, jy] = HALTON[o.frame % 16].map((v, i) => v * 2 / (i ? h : w));
     const view = (jx, jy) => [0, 1, 2].flatMap(i => [r[i] / tw + jx * f[i], up[i] / th + jy * f[i], 0, f[i]]).concat(0, 0, near, 0);
-    const still = view(0, 0), moved = o.cam ? cam.map((v, i) => v - o.cam[i]) : [0, 0, 0], far = Math.hypot(...moved) > 30;
+    const still = view(0, 0), moved = o.cam ? cam.map((v, i) => v - o.cam[i]) : [0, 0, 0], far = Math.hypot(...moved) > 30, fresh = far || !o.cam || o.dim !== dim;   // 刚进来、传送走了：慢慢变的那些直接到位
     if (far) o.frame = 0;
+    o.dim = dim;
     d.set(view(jx, jy), 0); d.set(still, 16); d.set(o.cam && !far ? o.still : still, 32);
     const wetness = dim ? 0 : weather.wasRain + (weather.rain - weather.wasRain) * part, bump = (x, at, wide) => Math.exp(-(((x - at) / wide) ** 2)), level = levelsAt(...cam).map(v => v / 15), early = sun[0] > 0;
-    const flash = !dim && weather.flash > 0 && !opt.noFlash ? 0.35 : 0;
+    const flash = !dim && weather.flash > 0 && !opt.noFlash ? 0.35 : 0, clockNow = performance.now(), spent = Math.min(200, clockNow - (o.clockWas ?? clockNow - 16)), dt = spent / 1000;
+    o.pace += (spent - o.pace) * 0.1; o.clockWas = clockNow;
     const soak = fallAt(...cam) === 1 ? wetness : 0;   // 沙漠里不下雨，雪原下的是雪，地面都不会湿
-    o.damp = o.damp === undefined || o.frame === 0 ? soak : o.damp + Math.max(-0.0006, Math.min(0.004, soak - o.damp));
-    o.eye = o.eye ? o.eye.map((v, i) => v + (level[i] - v) * (o.frame ? 0.06 : 1)) : level;
+    o.damp = fresh ? soak : o.damp + Math.max(-dt * 0.035, Math.min(dt * 0.24, soak - o.damp));
+    o.eye = fresh ? level : o.eye.map((v, i) => v + (level[i] - v) * (1 - Math.exp(-dt * 3.7)));
     d.set([...sun, 7 * (1 + 24 * bump(sun[1], -0.1, 0.055) + 0.45 * bump(sun[1], 0.12, 0.16) + 1.6 * bump(sun[1], 0, 0.035))], 64);
     d.set([...light, bySun ? 1 : 0], 68);
     d.set([...moved, o.frame], 72);
     d.set([w, h, 1 / w, 1 / h], 76);
     d.set([jx, jy, o.size.shade, o.size.far], 80);
     d.set([o.fit.W, o.fit.H, 1 / o.fit.W, 1 / o.fit.H], 116);
-    const clockNow = performance.now(); o.pace += (Math.min(200, clockNow - (o.clockWas ?? clockNow - 16)) - o.pace) * 0.1; o.clockWas = clockNow;
     d.set([wetness, o.damp, flash, dim ? 1 : 0], 84);
     d.set([...o.eye, cam[1] - 63, MOON_BRIGHT[daylight.moon & 7]], 88);
     // 云：每天多少不一样，下雨时布满
@@ -12245,13 +12535,14 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     d[115] = dim ? 0.86 : 0.86 - 0.12 * noon * (1 - wetness) + 0.2 * Math.max(0, Math.min(1, -sun[1] * 5 + 0.1)) + 0.5 * bump(sun[1], -0.13, 0.09);   // 曝光：正午收一点，夜里放一点
     const storm = wetness * (weather.wasThunder + (weather.thunder - weather.wasThunder) * part);
     d[115] *= (0.88 + 0.0024 * video.bright) * (1 - 0.3 * storm);   // 视频设置里的亮度；雷雨时更暗
+    luxScene(o, { cam, sun, wetness, storm, dt, days, turnOver, luck, fresh });
     o.cam = [...cam]; o.still.set(still);
     return { sun, light, basis: [axis, across], wetness };
   }
   // 云图轮流画：三张里两张在用，一张在画，每帧画十六分之一，画完一整张再换上去
   function luxDome(o, enc, N, cam) {
-    if (!o.data[95]) return;
-    const at = [cam[0] + o.data[93], cam[1], cam[2] + o.data[94]], jump = o.domeSun && (N.sun[0] * o.domeSun[0] + N.sun[1] * o.domeSun[1] + N.sun[2] * o.domeSun[2] < 0.999 || Math.abs(N.wetness - o.domeWet) > 0.1);
+    if (!o.data[151]) return;
+    const at = [cam[0] + o.data[93], cam[1], cam[2] + o.data[94]], jump = o.domeSun && (N.sun[0] * o.domeSun[0] + N.sun[1] * o.domeSun[1] + N.sun[2] * o.domeSun[2] < 0.999 || Math.abs(N.wetness - o.domeWet) > 0.4);
     const fresh = !o.domeSun || jump || Math.hypot(...o.domeAt[(o.domeTurn + 2) % 3].map((v, i) => v - at[i])) > 200;
     const draw = (from, to) => {
       const pass = enc.beginRenderPass({ colorAttachments: [{ view: o.views.domes[o.domeTurn], loadOp: "load", storeOp: "store" }] }), n = o.size.dome / 4;
