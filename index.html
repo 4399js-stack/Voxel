@@ -1484,7 +1484,8 @@ fn skyUv(d : vec3f) -> vec2f {
 fn skyGlow(d : vec3f) -> vec3f {   // 往脚下看时不再分东南西北
   let c = textureSampleLevel(skyTex, fine, skyUv(d) * vec2f(1.0, 0.985) + vec2f(0.0, 0.0075), 0.0).rgb;
   if (d.y >= 0.0) { return c; }
-  return mix(c, textureSampleLevel(skyTex, fine, vec2f(0.5, 0.0075), 0.0).rgb, smoothstep(0.0, 0.9, -d.y));
+  let low = smoothstep(0.0, 0.3, -d.y);   // 收得快一点：不然太阳底下会拖出一条亮柱子
+  return mix(c, textureSampleLevel(skyTex, fine, vec2f(0.5, 0.0075), 0.0).rgb * mix(vec3f(1.0), vec3f(0.66, 0.78, 0.9), smoothstep(0.0, 0.8, -d.y)), low);
 }
 
 // ---- 云 ----
@@ -1493,7 +1494,7 @@ const CLOUD_TALL = 110.0;
 fn cloudBase(p : vec2f) -> f32 {
   let q = p + l.cloud.yz;
   let big = textureSampleLevel(mottle, wrapS, q / 3072.0, 0.0);
-  let mid = textureSampleLevel(mottle, wrapS, q / 1024.0 + 0.37, 0.0);
+  let mid = textureSampleLevel(mottle, wrapS, (q + l.cloud.yz) / 1024.0 + 0.37, 0.0);   // 小块飘得比大块快，云一边飘一边变样子
   return big.r * 0.62 + mid.g * 0.38;
 }
 fn cloudBulk(p : vec2f) -> f32 { return ramp(1.0 - l.cloud.x, 1.0 - l.cloud.x + 0.3, cloudBase(p)); }
@@ -1506,14 +1507,15 @@ fn cloudThick(p : vec3f, fuzzy : bool) -> f32 {
   if (d <= 0.0) { return 0.0; }
   if (fuzzy) {
     let q = vec3f(p.x + l.cloud.y, p.y, p.z + l.cloud.z);
-    let a = textureSampleLevel(puff, wrapS, (q + vec3f(l.cloud.y * 0.2, 0.0, 0.0)) / 96.0, 0.0);
+    let a = textureSampleLevel(puff, wrapS, (q + vec3f(l.cloud.y * 0.25, 0.0, 0.0)) / 96.0, 0.0);
     d -= a.r * 0.34 * (1.0 - d * 0.5);
     if (TIER >= 1 && d > 0.0) {
-      let b = textureSampleLevel(puff, wrapS, (q * vec3f(1.0, 1.4, 1.0) + vec3f(l.cloud.y * 0.4, 0.0, 0.0)) / 32.0, 0.0);
-      d -= mix(b.g, 1.0 - b.g, low) * 0.16;
+      let b = textureSampleLevel(puff, wrapS, (q * vec3f(1.0, 1.4, 1.0) + vec3f(l.cloud.y * 0.5, 0.0, 0.0)) / 32.0, 0.0);
+      d -= mix(b.g, 1.0 - b.g, low) * 0.2;
+      if (TIER >= 3 && d > 0.0) { d -= (1.0 - textureSampleLevel(puff, wrapS, q / 12.0, 0.0).g) * 0.06; }
     }
   }
-  return clamp(d * 2.6, 0.0, 1.0);
+  return clamp(d * 3.6, 0.0, 1.0);
 }
 const CLOUD_LOSS = 0.085;
 struct Haze { light : vec3f, left : f32 };
@@ -1566,10 +1568,15 @@ fn cloudMarch(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
     var spread = 1.0;
     for (var k = 0; k < 4; k++) {
       lit += amount * exp(-deep * CLOUD_LOSS * spread) * (0.72 * lobe(c, 0.78 * spread) + 0.28 * lobe(c, -0.25 * spread));
-      amount *= 0.62; spread *= 0.42;
+      amount *= 0.52; spread *= 0.5;
     }
     let powder = 1.0 - exp(-thick * 9.0 - 0.35);
-    let here = direct * lit * 4.2 * mix(powder, 1.0, 0.5 + 0.5 * c) + mix(beneath, above, 0.25 + 0.75 * low) * 0.95;
+    var here = direct * lit * 4.2 * mix(powder, 1.0, 0.5 + 0.5 * c) + mix(beneath, above, 0.25 + 0.75 * low) * mix(0.34, 1.0, smoothstep(0.0, 0.65, low)) * mix(1.0, 0.7, thick);   // 云底照不到天光，发灰
+    {   // 云肚子一团深一团浅；下雨时最明显
+      let s = p.xz + l.cloud.yz;
+      let n = textureSampleLevel(mottle, wrapS, s / 1536.0 + 0.11, 0.0).r * 0.6 + textureSampleLevel(mottle, wrapS, (s + l.cloud.yz) * vec2f(1.0, 1.5) / 512.0, 0.0).g * 0.4;
+      here *= mix(1.0, 0.34 + 1.5 * ramp(0.25, 0.75, n), max(l.wet.x, 0.6 * (1.0 - smoothstep(0.05, 0.55, low))));
+    }
     sum += left * here * (1.0 - gone);
     where_ += t * left * (1.0 - gone); weight += left * (1.0 - gone);
     left *= gone;
@@ -1585,11 +1592,13 @@ fn cloudMarch(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
 // 高处的卷云：薄薄一层，顺着风拉长
 fn wisps(eye : vec3f, d : vec3f) -> Haze {
   if (d.y < 0.02) { return Haze(vec3f(0.0), 1.0); }
-  let p = eye.xz + d.xz * ((760.0 - eye.y) / d.y) + l.cloud.yz * 1.7;
-  let warp = textureSampleLevel(mottle, wrapS, p / 6144.0, 0.0).rg - 0.5;
+  let p = eye.xz + d.xz * ((760.0 - eye.y) / d.y) + l.cloud.yz * 2.0;
+  let wide = textureSampleLevel(mottle, wrapS, p / 6144.0 + 0.43, 0.0);
+  let warp = (textureSampleLevel(mottle, wrapS, p / 6144.0, 0.0).rb - 0.5) * 2.2 + (textureSampleLevel(mottle, wrapS, p / 2048.0 + 0.7, 0.0).br - 0.5) * 0.5;
   let a = textureSampleLevel(mottle, wrapS, (p * vec2f(1.0, 3.0) + warp * 900.0) / 3072.0, 0.0);
   let b = textureSampleLevel(mottle, wrapS, (p * vec2f(1.0, 2.0) + warp * 500.0) / 1024.0 + 0.19, 0.0);
-  let t = ramp(0.52, 0.9, a.r * 0.7 + b.b * 0.3) * ramp(0.02, 0.16, d.y) * 0.5 * (0.6 + l.cloud.x);
+  let hair = textureSampleLevel(mottle, wrapS, (p * vec2f(1.0, 5.0) + warp * 1100.0) / 1024.0 + 0.57, 0.0).r;   // 一丝一丝的细毛
+  let t = ramp(0.5, 0.92, a.r * 0.62 + b.b * 0.2 + hair * 0.18) * (0.15 + 0.85 * ramp(0.38, 0.62, wide.r)) * ramp(0.02, 0.16, d.y) * 0.5 * (0.6 + l.cloud.x);
   let c = dot(d, l.light.xyz);
   let direct = textureLoad(lampTex, vec2i(1, 0), 0).rgb;
   let above = textureLoad(lampTex, vec2i(10, 0), 0).rgb / PI;
@@ -1643,9 +1652,10 @@ fn heapAt(p : vec3f, fuzzy : i32) -> f32 {
 }
 fn heaps(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
   let flat_ = length(d.xz);
-  if (l.high.x < 0.01 || d.y < 0.004 || flat_ < 0.3) { return Haze(vec3f(0.0), 1.0); }
-  let from_ = max(HEAP_NEAR / flat_, (HEAP_LOW - eye.y) / d.y);
-  let to = min(HEAP_FAR / flat_, (HEAP_LOW + HEAP_TALL - eye.y) / d.y);
+  if (l.high.x < 0.01 || abs(d.y) < 0.0039 || flat_ < 0.3) { return Haze(vec3f(0.0), 1.0); }
+  let a = (HEAP_LOW - eye.y) / d.y; let b = (HEAP_LOW + HEAP_TALL - eye.y) / d.y;
+  let from_ = max(HEAP_NEAR / flat_, min(a, b));
+  let to = min(HEAP_FAR / flat_, max(a, b));
   if (to <= from_) { return Haze(vec3f(0.0), 1.0); }
   let toward = l.light.xyz;
   let c = dot(d, toward);
@@ -1687,7 +1697,7 @@ fn heaps(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
     if (left < 0.03) { left = 0.0; break; }
     t += small;
   }
-  if (weight > 0.0) { sum = mix(skyGlow(vec3f(d.x, max(d.y, 0.02), d.z)) * (1.0 - left), sum, exp(-where_ / weight / 9000.0) * (1.0 - ramp(0.55, 1.0, where_ / weight * flat_ / HEAP_FAR))); }
+  if (weight > 0.0) { sum = mix(skyGlow(vec3f(d.x, max(d.y, 0.02), d.z)) * (1.0 - left), sum, exp(-where_ / weight / 9000.0) * mix(0.25, 1.0, ramp(-0.02, 0.06, d.y)) * (1.0 - ramp(0.55, 1.0, where_ / weight * flat_ / HEAP_FAR))); }
   return Haze(sum, left);
 }
 // 夜光云：比所有的云都高得多，太阳落山以后还照得到，发银蓝色的光
@@ -1766,7 +1776,7 @@ fn drape(far : vec4f, near : Haze) -> vec4f { return vec4f(near.light + near.lef
   if (l.cloud.w > 0.5) {
     sky = drape(sky, wisps(eye, d));
     sky = drape(sky, scales(eye, d));
-    sky = drape(sky, heaps(eye, d, jitter));
+    sky = drape(sky, heaps(eye, slope, jitter));
     sky = drape(sky, cloudMarch(eye, slope, jitter));
     sky = drape(sky, slits(eye, d));
   }
@@ -3246,7 +3256,7 @@ async function main() {
   const LUX_KEY = "voxel-dig-shaders", LUX_TIERS = ["低", "中", "高", "极致"];
   // 每一档：阴影图多大、阴影多远、云图多大、花草的影子画到多远、阳光照进水里要不要算深浅
   // scale：低档先用小一圈的画面算，再拼成整张
-  const LUX_SIZES = [{ shade: 1024, far: 80, dome: 320, herbs: 0, scale: 0.75 }, { shade: 2048, far: 112, dome: 448, herbs: 32, scale: 1 }, { shade: 2048, far: 128, dome: 640, herbs: 48, pool: true, scale: 1 }, { shade: 2560, far: 144, dome: 768, herbs: 64, pool: true, scale: 1 }];
+  const LUX_SIZES = [{ shade: 1024, far: 80, dome: 320, herbs: 0, scale: 0.75 }, { shade: 2048, far: 112, dome: 448, herbs: 32, scale: 1 }, { shade: 2048, far: 128, dome: 720, herbs: 48, pool: true, scale: 1 }, { shade: 2560, far: 144, dome: 896, herbs: 64, pool: true, scale: 1 }];
   // trying：第一次用某一档，还不知道这台设备行不行。画好几十帧以前就没了的话，下次打开先关着，免得一进来又卡死
   const luxWant = { on: 0, tier: 2 }, luxFine = new Set();
   let luxTrying = false;
