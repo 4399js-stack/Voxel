@@ -974,6 +974,7 @@ struct Lux {
   glowA : vec4f,     // 极光下面的颜色，w = 1 时天上有东西要画（云或者极光）
   glowB : vec4f,     // 极光上面的颜色，w = 风有多大（0-1）
   sheet : vec4f,     // 这一天的云型：x = 低云铺成一整片的程度，y = 高处一层毛玻璃似的云有多少，z = 云里的闪光，w = 1 时云图只画上半边天
+  tile  : vec4f,     // 低云底图：画它的时候云飘到哪里（x、z）；z = 1 时有新出现的区块正在慢慢显出来，w = 1 时影子那一圈里有水
 };
 @group(1) @binding(0) var<uniform> l : Lux;
 override HAND : bool = false;   // 第一人称的手：跟着镜头走
@@ -986,6 +987,8 @@ fn ramp(a : f32, b : f32, x : f32) -> f32 { return clamp((x - a) / (b - a), 0.0,
 fn grain(p : vec2f) -> f32 { return fract(52.9829189 * fract(dot(p + 5.588238 * (l.walk.w % 64.0), vec2f(0.06711056, 0.00583715)))); }
 // 圆盘上均匀散开的第 i 个点
 fn petal(i : f32, n : f32, turn : f32) -> vec2f { let a = i * 2.3999632 + turn * 6.2831853; return sqrt((i + 0.5) / n) * vec2f(cos(a), sin(a)); }
+// 同样的点，一个接一个取的时候每次转一个黄金角就行，不用重新算 sin 和 cos
+fn spin(v : vec2f) -> vec2f { return vec2f(-0.73736886 * v.x - 0.67549032 * v.y, 0.67549032 * v.x - 0.73736886 * v.y); }
 fn lobe(c : f32, g : f32) -> f32 { let k = 1.0 + g * g - 2.0 * g * c; return (1.0 - g * g) / (4.0 * PI * k * sqrt(k)); }   // 散射的方向分布
 fn signs(v : vec2f) -> vec2f { return select(vec2f(-1.0), vec2f(1.0), v >= vec2f(0.0)); }
 // 方向 <-> 一张方图上的位置（八面体展开）
@@ -1357,6 +1360,7 @@ struct Cast { @builtin(position) pos : vec4f, @location(0) uv : vec2f, @location
   return Cast(inShade(o.world - u.camPos.xyz), o.uv, o.layer);
 }
 @fragment fn lfHolesCast(v : Cast) { if (u.fwd.w < 0.5 && textureSampleLevel(tiles, samp, clamp(v.uv, vec2f(0.001), vec2f(0.999)), v.layer, 0.0).a < 0.5) { discard; } }
+@fragment fn lfWipe(v : Sky) -> @builtin(frag_depth) f32 { return textureLoad(shadeTex, vec2i(v.pos.xy), 0); }   // 把一小块恢复成只有地形的样子
 @fragment fn lfThinCast(v : Cast) { if (textureSampleLevel(tiles, samp, v.uv, v.layer, 0.0).a < 0.5) { discard; } }
 @fragment fn lfMobCast(v : Cast) { if (textureSampleLevel(mobTex, samp, v.uv, v.layer, 0.0).a < 0.3) { discard; } }
 
@@ -1371,7 +1375,8 @@ struct Cast { @builtin(position) pos : vec4f, @location(0) uv : vec2f, @location
 @group(1) @binding(8) var puff : texture_3d<f32>;       // 立体噪声
 @group(1) @binding(9) var domeOld : texture_2d<f32>;    // 云图，上上张和上一张
 @group(1) @binding(10) var domeNew : texture_2d<f32>;
-@group(1) @binding(11) var lampTex : texture_2d<f32>;   // 0 直射光 1 太阳光 2-7 六个方向的环境光 8 天空的平均亮度
+@group(1) @binding(11) var tileTex : texture_2d<f32>;   // 低云的底图：x = 哪里有云，y = 云边的碎块。3072 格一个来回
+@group(1) @binding(14) var<uniform> lampRow : array<vec4f, 16>;   // 0 直射光 1 太阳光 2-7 六个方向的环境光 8 天空的平均亮度 9 天边那一圈云 10 照到云顶的天光
 @group(1) @binding(12) var shadeTex : texture_depth_2d;
 @group(1) @binding(13) var wetTex : texture_depth_2d;   // 从太阳看过去的水面
 const GROUND = 6360.0;   // 千米
@@ -1492,18 +1497,22 @@ fn skyGlow(d : vec3f) -> vec3f {   // 往脚下看时不再分东南西北
 // ---- 云 ----
 const CLOUD_LOW = 196.0;
 const CLOUD_TALL = 110.0;
-fn cloudBase(p : vec2f) -> f32 {
-  let q = p + l.cloud.yz;
-  let big = textureSampleLevel(mottle, wrapS, q / 3072.0, 0.0);
-  let mid = textureSampleLevel(mottle, wrapS, (q + l.cloud.yz) / 1024.0 + 0.37, 0.0);   // 小块飘得比大块快，云一边飘一边变样子
-  return big.r * 0.62 + mid.g * 0.38;
+// 哪里有云只看水平位置，几层噪声先合成一张图，用的时候查一次就够。云飘得很慢，这张图十几帧换一次
+@fragment fn lfTile(v : Sky) -> @location(0) vec4f {
+  let q = v.pos.xy * 3.0;
+  let big = textureSampleLevel(mottle, wrapS, q / 3072.0, 0.0).r;
+  let mid = textureSampleLevel(mottle, wrapS, (q + l.tile.xy) / 1024.0 + 0.37, 0.0).g;   // 小块飘得比大块快，云一边飘一边变样子
+  return vec4f(big * 0.62 + mid * 0.38, textureSampleLevel(mottle, wrapS, q / 512.0 + 0.13, 0.0).b, 0.0, 1.0);
 }
-fn cloudBulk(p : vec2f) -> f32 { return ramp(1.0 - l.cloud.x, 1.0 - l.cloud.x + 0.3, cloudBase(p)); }
+fn cloudTile(p : vec2f) -> vec2f { return textureSampleLevel(tileTex, wrapS, (p + l.cloud.yz) / 3072.0, 0.0).xy; }
+fn cloudBulk(p : vec2f) -> f32 { return ramp(1.0 - l.cloud.x, 1.0 - l.cloud.x + 0.3, cloudTile(p).x); }
 // 某一点的浓淡。low = 0 云底，1 云顶：底下平，越往上越收
 fn cloudThick(p : vec3f, fuzzy : bool) -> f32 {
   let low = (p.y - CLOUD_LOW) / CLOUD_TALL;
   if (low <= 0.0 || low >= 1.0) { return 0.0; }
-  let bulk = cloudBulk(p.xz);
+  return cloudForm(p, low, cloudBulk(p.xz), fuzzy);
+}
+fn cloudForm(p : vec3f, low : f32, bulk : f32, fuzzy : bool) -> f32 {
   let flat_ = l.sheet.x;
   var d = (bulk - smoothstep(0.15, 1.0, low) * 0.85) * smoothstep(0.0, 0.14, low);
   if (flat_ > 0.0) { d = mix(d, bulk * smoothstep(0.0, 0.1, low) * (1.0 - smoothstep(0.2, 0.46 + 0.1 * bulk, low)), flat_); }   // 铺平的那种又薄又宽
@@ -1522,14 +1531,14 @@ fn cloudThick(p : vec3f, fuzzy : bool) -> f32 {
 }
 const CLOUD_LOSS = 0.085;
 // 光在云里来回弹：每弹一次弱一半，也散得更开。离太阳很近的薄边格外亮
-fn bounces(c : f32, deep : f32) -> f32 {
-  var lit = 0.0; var amount = 1.0; var spread = 1.0;
-  for (var k = 0; k < 4; k++) {
-    lit += amount * exp(-deep * spread) * (0.72 * lobe(c, 0.78 * spread) + 0.28 * lobe(c, -0.25 * spread));
-    amount *= 0.52; spread *= 0.5;
-  }
-  return lit + 0.06 * exp(-deep * 1.4) * lobe(c, 0.965);
+// 散射的方向分布只跟看的方向有关，一条视线上算一次就够（ways），后面只剩厚薄
+struct Ways { four : vec4f, edge : f32 };
+fn lobe4(c : f32, g : vec4f) -> vec4f { let k = 1.0 + g * g - 2.0 * g * c; return (1.0 - g * g) / (4.0 * PI * k * sqrt(k)); }
+fn waysOf(c : f32) -> Ways {
+  let spread = vec4f(1.0, 0.5, 0.25, 0.125);
+  return Ways(vec4f(1.0, 0.52, 0.2704, 0.140608) * (0.72 * lobe4(c, 0.78 * spread) + 0.28 * lobe4(c, -0.25 * spread)), 0.06 * lobe(c, 0.965));
 }
+fn bounces(w : Ways, deep : f32) -> f32 { return dot(w.four, exp(-deep * vec4f(1.0, 0.5, 0.25, 0.125))) + w.edge * exp(-deep * 1.4); }
 struct Haze { light : vec3f, left : f32 };
 fn cloudMarch(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
   let a = (CLOUD_LOW - eye.y) / d.y;
@@ -1539,12 +1548,13 @@ fn cloudMarch(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
   let far0 = min(max(a, b), near0 + 900.0);
   if (far0 <= 0.0 || near0 > 7000.0) { return Haze(vec3f(0.0), 1.0); }
   let count = select(select(36, 28, TIER < 3), 22, TIER < 2);
+  let ways = waysOf(dot(d, l.light.xyz));
   let long = (far0 - near0) / f32(count);
   let toward = l.light.xyz;
   let c = dot(d, toward);
-  let direct = textureLoad(lampTex, vec2i(1, 0), 0).rgb;
-  let above = textureLoad(lampTex, vec2i(10, 0), 0).rgb / PI;
-  let beneath = textureLoad(lampTex, vec2i(5, 0), 0).rgb / PI;
+  let direct = lampRow[1].rgb;
+  let above = lampRow[10].rgb / PI;
+  let beneath = lampRow[5].rgb / PI;
   var sum = vec3f(0.0);
   var left = 1.0;
   var where_ = 0.0;
@@ -1552,10 +1562,17 @@ fn cloudMarch(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
   // 先大步找，碰到云退回来改成小步，云边才不会毛
   let big = long * 1.7; let small = long * 0.6;
   var t = near0 + big * jitter; var close = false; var missed = 0;
+  var dense = 0; var glowing = vec3f(0.0); var owed = 0.0;   // owed：还没算光的那一步占多少
+  let hop = 170.0 / max(length(d.xz), 0.1);
   for (var i = 0; i < count * 2; i++) {
     if (t > far0) { break; }
     let p = eye + d * t;
-    let thick = cloudThick(p, close);   // 大步找的时候看没有被蚀掉边的整块，薄边才不会漏掉
+    var thick = 0.0;
+    if (close) { thick = cloudThick(p, true); } else {   // 大步找的时候看没有被蚀掉边的整块，薄边才不会漏掉
+      let gap = 1.0 - l.cloud.x - cloudTile(p.xz).x;
+      if (gap > 0.0) { t += max(big, gap * hop); continue; }   // 离云还远：噪声变得没那么快，可以放心跳过去
+      thick = cloudForm(p, clamp((p.y - CLOUD_LOW) / CLOUD_TALL, 0.0, 1.0), min(-gap / 0.3, 1.0), false);
+    }
     if (!close) {
       if (thick > 0.0) { close = true; missed = 0; t = max(t - big + small * (0.5 + jitter), near0); } else { t += big; }
       continue;
@@ -1567,14 +1584,21 @@ fn cloudMarch(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
       continue;
     }
     missed = 0;
+    let gone = exp(-thick * CLOUD_LOSS * small);
+    dense++;
+    if (dense > 2 && (dense & 1) == 1) {   // 云边上的头两步认真算；往里走光变得慢，隔一步算一次，中间的取前后两次的平均
+      owed = left * (1.0 - gone); where_ += t * left * (1.0 - gone); weight += left * (1.0 - gone);
+      left *= gone; t += small;
+      if (left < 0.02) { left = 0.0; break; }
+      continue;
+    }
     // 往太阳那边走几步，看有多厚
     var deep = 0.0;
     var reach = 5.0;
     var q = p;
     for (var k = 0; k < select(5, 4, TIER < 2); k++) { q += toward * reach; deep += cloudThick(q, k < 2) * reach; reach *= 1.9; }
     let low = (p.y - CLOUD_LOW) / CLOUD_TALL;
-    let gone = exp(-thick * CLOUD_LOSS * small);
-    let lit = bounces(c, deep * CLOUD_LOSS);
+    let lit = bounces(ways, deep * CLOUD_LOSS);
     // 天光从上面来：往上量一量还有多厚的云。地面再往上反一点，照亮云底
     var soft = mix(beneath, above, 0.25 + 0.75 * low) * mix(0.34, 1.0, smoothstep(0.0, 0.65, low)) * mix(1.0, 0.7, thick);
     if (TIER >= 2) {
@@ -1583,17 +1607,20 @@ fn cloudMarch(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
     }
     let powder = 1.0 - exp(-thick * 9.0 - 0.35);
     var here = direct * lit * 4.2 * mix(powder, 1.0, 0.5 + 0.5 * c) + soft;
-    {   // 云肚子一团深一团浅；下雨时最明显
+    let belly = max(l.wet.x, 0.6 * (1.0 - smoothstep(0.05, 0.55, low)));
+    if (belly > 0.0) {   // 云肚子一团深一团浅；下雨时最明显
       let s = p.xz + l.cloud.yz;
       let n = textureSampleLevel(mottle, wrapS, s / 1536.0 + 0.11, 0.0).r * 0.6 + textureSampleLevel(mottle, wrapS, (s + l.cloud.yz) * vec2f(1.0, 1.5) / 512.0, 0.0).g * 0.4;
-      here *= mix(1.0, 0.34 + 1.5 * ramp(0.25, 0.75, n), max(l.wet.x, 0.6 * (1.0 - smoothstep(0.05, 0.55, low))));
+      here *= mix(1.0, 0.34 + 1.5 * ramp(0.25, 0.75, n), belly);
     }
-    sum += left * here * (1.0 - gone);
+    sum += owed * 0.5 * (glowing + here) + left * here * (1.0 - gone);
+    glowing = here; owed = 0.0;
     where_ += t * left * (1.0 - gone); weight += left * (1.0 - gone);
     left *= gone;
     if (left < 0.02) { left = 0.0; break; }
     t += small;
   }
+  sum += owed * glowing;
   if (weight > 0.0) {   // 越远越融进天空
     let fade = exp(-where_ / weight / 2600.0);
     sum = mix(skyGlow(vec3f(d.x, max(d.y, 0.02), d.z)) * (1.0 - left), sum, fade);
@@ -1611,8 +1638,8 @@ fn wisps(eye : vec3f, d : vec3f) -> Haze {
   let hair = textureSampleLevel(mottle, wrapS, (p * vec2f(1.0, 5.0) + warp * 1100.0) / 1024.0 + 0.57, 0.0).r;   // 一丝一丝的细毛
   let t = ramp(0.5, 0.92, a.r * 0.62 + b.b * 0.2 + hair * 0.18) * (0.15 + 0.85 * ramp(0.38, 0.62, wide.r)) * ramp(0.02, 0.16, d.y) * 0.5 * (0.6 + l.cloud.x);
   let c = dot(d, l.light.xyz);
-  let direct = textureLoad(lampTex, vec2i(1, 0), 0).rgb;
-  let above = textureLoad(lampTex, vec2i(10, 0), 0).rgb / PI;
+  let direct = lampRow[1].rgb;
+  let above = lampRow[10].rgb / PI;
   return Haze((direct * (0.8 * lobe(c, 0.7) + 0.35 * lobe(c, 0.0)) * 1.6 + above * 0.7) * t, 1.0 - t);
 }
 // 中间那层高积云：高空里一小块一小块排成片，有厚度，朝着太阳的一边亮、背着的一边暗。
@@ -1632,9 +1659,10 @@ fn scales(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
   if (d.y < 0.03 || max(l.high.y, l.sheet.y) < 0.01) { return Haze(vec3f(0.0), 1.0); }
   let p = eye.xz + d.xz * ((SCALE_LOW + 10.0 - eye.y) / d.y) + l.cloud.yz;
   let wide = textureSampleLevel(mottle, wrapS, p / 3072.0 + 0.61, 0.0);
+  let ways = waysOf(dot(d, l.light.xyz));
   let c = dot(d, l.light.xyz);
-  let direct = textureLoad(lampTex, vec2i(1, 0), 0).rgb;
-  let above = textureLoad(lampTex, vec2i(10, 0), 0).rgb / PI;
+  let direct = lampRow[1].rgb;
+  let above = lampRow[10].rgb / PI;
   var out = Haze(vec3f(0.0), 1.0);
   let much = ramp(0.66 - 0.24 * l.high.y, 0.86 - 0.24 * l.high.y, wide.r * 0.75 + wide.b * 0.25) * (1.0 - 0.8 * l.sheet.y);
   let haze = ramp(0.03, 0.14, d.y);
@@ -1651,7 +1679,7 @@ fn scales(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
       let deep = scaleAt(q + l.light.xyz * 6.0, much, skew) * 9.0 + scaleAt(q + l.light.xyz * 18.0, much, skew) * 16.0;
       let gone = exp(-thick * 0.075 * long);
       let h = (q.y - SCALE_LOW) / SCALE_TALL;
-      sum += left * (1.0 - gone) * (direct * bounces(c, deep * 0.12) * 3.4 * mix(1.0 - exp(-thick * 6.0 - 0.4), 1.0, 0.5 + 0.5 * c) + above * (0.3 + 0.6 * h));
+      sum += left * (1.0 - gone) * (direct * bounces(ways, deep * 0.12) * 3.4 * mix(1.0 - exp(-thick * 6.0 - 0.4), 1.0, 0.5 + 0.5 * c) + above * (0.3 + 0.6 * h));
       left *= gone;
       if (left < 0.03) { break; }
     }
@@ -1661,7 +1689,7 @@ fn scales(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
     let n = textureSampleLevel(mottle, wrapS, (p + (wide.rb - 0.5) * 300.0) * vec2f(1.0, 2.0) / 1024.0, 0.0);
     let thick = l.sheet.y * ramp(0.3, 0.72, wide.r * 0.8 + wide.b * 0.2) * (0.1 + 1.5 * n.r * n.r + 0.35 * n.g);
     let left = exp(-thick * 1.1 * min(1.0 / max(d.y, 0.2), 2.0) * haze);
-    let light = direct * (bounces(c, thick * 1.6) * 2.4 + 0.25 * lobe(c, 0.9) * exp(-thick)) + above * 0.8;
+    let light = direct * (bounces(ways, thick * 1.6) * 2.4 + 0.25 * lobe(c, 0.9) * exp(-thick)) + above * 0.8;
     out = Haze(out.light + out.left * light * (1.0 - left), out.left * left);
   }
   return out;
@@ -1671,6 +1699,7 @@ const HEAP_LOW = 215.0;
 const HEAP_TALL = 1300.0;
 const HEAP_NEAR = 2500.0;
 const HEAP_FAR = 7000.0;
+// 返回负数：这里没有，离最近的一座大约还有多远（越小越远）
 fn heapAt(p : vec3f, fuzzy : i32) -> f32 {
   let h = (p.y - HEAP_LOW) / HEAP_TALL;
   if (h <= 0.0 || h >= 1.0) { return 0.0; }
@@ -1678,7 +1707,9 @@ fn heapAt(p : vec3f, fuzzy : i32) -> f32 {
   let a = textureSampleLevel(mottle, wrapS, q / 6144.0 + 0.23, 0.0);
   let b = textureSampleLevel(mottle, wrapS, q / 3072.0 + 0.71, 0.0);
   // 0 边上 1 正中。离得近的慢慢散掉，不然会看到一刀切开的面
-  let m = ramp(0.64 - 0.16 * l.high.x, 0.88 - 0.16 * l.high.x, a.r * 0.8 + b.r * 0.2) - 1.0 + ramp(HEAP_NEAR, HEAP_NEAR + 1100.0, length(p.xz - u.camPos.xz));
+  let much = (a.r * 0.8 + b.r * 0.2 - 0.64 + 0.16 * l.high.x) / 0.24;
+  if (much < 0.0) { return much; }
+  let m = min(much, 1.0) - 1.0 + ramp(HEAP_NEAR, HEAP_NEAR + 1100.0, length(p.xz - u.camPos.xz));
   if (m <= 0.0) { return 0.0; }
   // 一团团圆滚滚的云头叠在一起，越往上越少
   let s = vec3f(q.x, p.y - u.camPos.w * 1.2, q.y);
@@ -1702,9 +1733,11 @@ fn heaps(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
   if (to <= from_) { return Haze(vec3f(0.0), 1.0); }
   let toward = l.light.xyz;
   let c = dot(d, toward);
-  let direct = textureLoad(lampTex, vec2i(1, 0), 0).rgb;
-  let above = textureLoad(lampTex, vec2i(10, 0), 0).rgb / PI;
-  let beneath = textureLoad(lampTex, vec2i(5, 0), 0).rgb / PI;
+  let direct = lampRow[1].rgb;
+  let above = lampRow[10].rgb / PI;
+  let beneath = lampRow[5].rgb / PI;
+  let spread = vec4f(1.0, 0.42, 0.1764, 0.074088);
+  let ways = vec4f(1.0, 0.6, 0.36, 0.216) * (0.7 * lobe4(c, 0.72 * spread) + 0.3 * lobe4(c, -0.22 * spread));
   // 先大步找，碰到云退回来改成小步
   let big = 130.0; let small = 34.0;
   var t = from_ + big * jitter; var close = false; var missed = 0;
@@ -1714,7 +1747,7 @@ fn heaps(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
     let p = eye + d * t;
     let thick = heapAt(p, select(0, select(2, 1, TIER < 1), close));
     if (!close) {
-      if (thick > 0.0) { close = true; missed = 0; t = max(t - big + small * (0.5 + jitter), from_); } else { t += big; }
+      if (thick > 0.0) { close = true; missed = 0; t = max(t - big + small * (0.5 + jitter), from_); } else { t += big * clamp(-2.0 * thick, 1.0, 3.0); }
       continue;
     }
     if (thick <= 0.0) {
@@ -1725,13 +1758,9 @@ fn heaps(eye : vec3f, d : vec3f, jitter : f32) -> Haze {
     }
     missed = 0;
     var deep = 0.0; var reach = 34.0; var q = p;
-    for (var k = 0; k < 4; k++) { q += toward * reach; deep += heapAt(q, select(0, 1, k < 2)) * reach; reach *= 2.1; }
+    for (var k = 0; k < 4; k++) { q += toward * reach; deep += max(heapAt(q, select(0, 1, k < 2)), 0.0) * reach; reach *= 2.1; }
     let gone = exp(-thick * 0.02 * small);
-    var lit = 0.0; var amount = 1.0; var spread = 1.0;
-    for (var k = 0; k < 4; k++) {
-      lit += amount * exp(-deep * 0.019 * spread) * (0.7 * lobe(c, 0.72 * spread) + 0.3 * lobe(c, -0.22 * spread));
-      amount *= 0.6; spread *= 0.42;
-    }
+    let lit = dot(ways, exp(-deep * 0.019 * vec4f(1.0, 0.42, 0.1764, 0.074088)));
     let low = clamp((p.y - HEAP_LOW) / HEAP_TALL * 1.6, 0.0, 1.0);
     let here = direct * lit * 4.2 * mix(1.0 - exp(-thick * 4.0 - 0.3), 1.0, 0.5 + 0.5 * c) + mix(beneath, above, 0.3 + 0.7 * low) * 0.9;
     sum += left * here * (1.0 - gone);
@@ -1783,16 +1812,17 @@ fn gapAt(p : vec3f, fine_ : f32) -> f32 {
   let up = (CLOUD_LOW + 30.0 - p.y) / max(l.light.y, 0.08);
   if (up <= 0.0) { return 1.0; }
   let s = p.xz + l.light.xz * up;
-  let base = cloudBase(s);
+  let base = cloudTile(s);
   let edge = 1.0 - l.cloud.x;
-  let small = textureSampleLevel(mottle, wrapS, (s + l.cloud.yz) / 512.0 + 0.13, 0.0).b;
-  return exp(-ramp(edge, edge + 0.3, base) * 4.5) * mix(1.0, mix(0.55, 1.2 * ramp(0.38, 0.6, small), fine_), ramp(edge - 0.2, edge + 0.02, base));
+  return exp(-ramp(edge, edge + 0.3, base.x) * 4.5) * mix(1.0, mix(0.55, 1.2 * ramp(0.38, 0.6, base.y), fine_), ramp(edge - 0.2, edge + 0.02, base.x));
 }
 // 云缝里漏下来的光：从镜头到云底这一段空气，没被云挡住的地方被照亮
 fn slits(eye : vec3f, d : vec3f) -> Haze {
   if (eye.y > CLOUD_LOW - 10.0 || d.y < 0.004) { return Haze(vec3f(0.0), 1.0); }
   let far = min((CLOUD_LOW - eye.y) / d.y, 1600.0);
-  let count = select(36, 24, TIER < 1);
+  let c = dot(d, l.light.xyz);
+  let near_ = ramp(-0.25, 0.75, c);   // 朝着太阳那边看最明显
+  let count = i32(clamp(far / 13.0, 10.0, select(36.0, 24.0, TIER < 1)) * select(0.5, 1.0, near_ > 0.0));
   let long = far / f32(count);
   var sum = 0.0; var all = 0.0;
   for (var i = 0; i < count; i++) {
@@ -1801,9 +1831,7 @@ fn slits(eye : vec3f, d : vec3f) -> Haze {
     let air = exp2(-max(p.y - 80.0, 0.0) / 60.0);
     sum += air * gapAt(p, 1.0 - 0.9 * ramp(250.0, 1000.0, t)); all += air;
   }
-  let c = dot(d, l.light.xyz);
-  let beam = textureLoad(lampTex, vec2i(1, 0), 0).rgb;
-  let near_ = ramp(-0.25, 0.75, c);   // 朝着太阳那边看最明显
+  let beam = lampRow[1].rgb;
   let dull = 0.0015 * mix(0.3, 1.0, l.light.w) * (1.0 - l.wet.x) * mix(0.2, 1.0, near_);   // 在云影里的那些地方没有光，比旁边暗
   return Haze(beam * sum * long * 0.0007 * (0.8 * lobe(c, 0.6) + 0.2 * lobe(c, 0.1)) * 1.6 * near_, exp(-long * ((all - sum) * dull + all * 0.0002)));
 }
@@ -1895,7 +1923,8 @@ fn skyBodies(d : vec3f) -> vec3f {
   let axis = vec3f(0.0, -TILT.y, TILT.x);
   let tangent = cross(axis, s);
   let q = vec3f(dot(d, s), dot(d, tangent), dot(d, axis));
-  var c = vec3f(star(q)) * (0.35 + 0.65 * dice(floor(q * 40.0)).x) * u.air.w * 0.55;
+  var c = vec3f(0.0);
+  if (u.air.w > 0.0) { c = vec3f(star(q)) * (0.35 + 0.65 * dice(floor(q * 40.0)).x) * u.air.w * 0.55; }   // 白天没有星星
   let away = acos(clamp(q.x, -1.0, 1.0)) * 57.29578;
   if (away < 2.0) { c = sunPower() * 26.0 * pow(max(1.0 - away * away / 4.0, 0.0), 0.28); }
   let near = 180.0 - away;
@@ -1922,7 +1951,7 @@ fn skyFar(d : vec3f, bodies : bool) -> vec3f {
   if (d.y > 0.012 || u.camPos.y > CLOUD_LOW - 20.0) { return skyAt(d, bodies) * l.domeB.w; }
   var c = skyGlow(d);
   if (bodies && d.y > -0.05) { c += skyBodies(d); }
-  let over = mix(textureLoad(lampTex, vec2i(9, 0), 0), domeAt(normalize(vec3f(d.x, 0.012, d.z))), smoothstep(-0.03, 0.012, d.y));
+  let over = mix(lampRow[9], domeAt(normalize(vec3f(d.x, 0.012, d.z))), smoothstep(-0.03, 0.012, d.y));
   return (c * over.a + over.rgb) * l.domeB.w;
 }
 // 东西和镜头之间隔着云（在云上面往下看，或者山顶伸进了云里）
@@ -2022,13 +2051,17 @@ fn nookArc(h : f32, n : f32) -> f32 { return 0.25 * (-cos(2.0 * h - n) + cos(n) 
   let odd = i32(l.walk.w) & 3;
   let px = min(vec2i(v.pos.xy) * 2 + vec2i(odd & 1, odd >> 1), edge);
   let z = textureLoad(deep, px, 0);
-  if (z <= 0.0 || isHand(z)) { return vec4f(1.0); }
-  let p = relAt(px, z);
+  let away = min(ahead(z), 60000.0);   // 离镜头多远也记下来，放大的时候要用
+  if (z <= 0.0 || isHand(z)) { return vec4f(1.0, away, 0.0, 1.0); }
+  // 旁边的点看出去的方向，就是这一点的加上往右、往下各挪一个像素的变化
+  let ray = lookOut((vec2f(px) + 0.5) * l.size.zw * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0));
+  let right = u.right.xyz * (2.0 * l.size.z); let under = u.up.xyz * (-2.0 * l.size.w);
+  let p = ray * ahead(z);
   let n = unfold(textureLoad(sheetB, px, 0).xy);
   let look = -normalize(p);
   let reach = 1.8;
   let wide = reach / ahead(z) * l.size.y * 0.5 / length(u.up.xyz);
-  if (wide < 1.5) { return vec4f(1.0); }
+  if (wide < 1.5) { return vec4f(1.0, away, 0.0, 1.0); }
   let rx = normalize(u.right.xyz); let ry = normalize(u.up.xyz);
   let g = grain(v.pos.xy);
   let g2 = fract(g * 7.13 + 0.37);
@@ -2051,42 +2084,52 @@ fn nookArc(h : f32, n : f32) -> f32 { return 0.25 * (-cos(2.0 * h - n) + cos(n) 
       for (var i = 0; i < steps; i++) {
         var q = (f32(i) + g2) / f32(steps);
         q = q * q + 1.3 / wide;
-        let at = px + vec2i(round(way * vec2f(sgn, -sgn) * q * min(wide, 220.0)));
+        let o = round(way * vec2f(sgn, -sgn) * (q * min(wide, 220.0)));
+        let at = px + vec2i(o);
         if (any(at < vec2i(0)) || any(at > edge)) { break; }
         let zz = textureLoad(deep, at, 0);
         if (zz <= 0.0) { continue; }
-        let to = relAt(at, zz) - base;
-        let far = length(to);
-        let weak = clamp(1.0 - (far / reach) * (far / reach), 0.0, 1.0);
-        rise[k] = max(rise[k], mix(-1.0, dot(to, look) / max(far, 0.0001), weak));
+        let to = (ray + right * o.x + under * o.y) * ahead(zz) - base;
+        let far = max(dot(to, to), 0.00000001);
+        rise[k] = max(rise[k], mix(-1.0, dot(to, look) * inverseSqrt(far), clamp(1.0 - far / (reach * reach), 0.0, 1.0)));
       }
     }
     let h0 = bend + max(-acos(rise.x) - bend, -PI * 0.5);
     let h1 = bend + min(acos(rise.y) - bend, PI * 0.5);
     sum += size * (nookArc(h0, bend) + nookArc(h1, bend));
   }
-  return vec4f(clamp(sum / f32(slices), 0.0, 1.0));
+  return vec4f(clamp(sum / f32(slices), 0.0, 1.0), away, 0.0, 1.0);
 }
+// 放大半分辨率的图：高、极致看周围 4 x 4 个点，低、中看 2 x 2 个。离得越近、远近越一样的占得越多。
+// 每次取四个点；w 里依次是 (0,1) (1,1) (1,0) (0,0)
+fn near4(at : vec2f) -> vec4f { let q = exp(-0.6 * vec4f(at * at, (1.0 - at) * (1.0 - at))); return vec4f(q.x * q.w, q.z * q.w, q.z * q.y, q.x * q.y); }
 fn nookAt(px : vec2i, dist : f32) -> f32 {
   let p = (vec2f(px) + 0.5) * 0.5 - 0.5;
-  let edge = vec2i(textureDimensions(nookTex)) - 1;
-  let full = vec2i(l.size.xy) - 1;
+  let size = 1.0 / vec2f(textureDimensions(nookTex));
+  let base = floor(p); let f = p - base;
+  let sharp = 9.0 / (0.3 + dist * 0.05);
   var sum = 0.0; var weight = 0.0001;
-  let wide = select(1, 0, TIER < 2);
-  let base = vec2i(floor(p));
-  for (var y = -wide; y <= 1 + wide; y++) { for (var x = -wide; x <= 1 + wide; x++) {
-    let c = clamp(base + vec2i(x, y), vec2i(0), edge);
-    let away = abs(ahead(textureLoad(deep, min(c * 2, full), 0)) - dist);
-    let off = vec2f(c) - p;
-    let w = exp(-dot(off, off) * 0.6) * exp(-away * 9.0 / (0.3 + dist * 0.05)) + 0.00001;
-    sum += textureLoad(nookTex, c, 0).r * w; weight += w;
-  } }
+  for (var i = 0; i < select(4, 1, TIER < 2); i++) {
+    let c = select(vec2f(f32(i & 1), f32(i >> 1)) * 2.0 - 1.0, vec2f(0.0), TIER < 2);
+    let uv = (base + c + 1.0) * size;
+    let w = near4(f - c) * exp(-abs(textureGather(1, nookTex, fine, uv) - dist) * sharp) + 0.00001;
+    sum += dot(textureGather(0, nookTex, fine, uv), w); weight += dot(w, vec4f(1.0));
+  }
   return sum / weight;
 }
 
 // ---- 阴影 ----
 const SHADE_DEEP = 768.0;   // 阴影图从头到尾多少格
 fn shadeUv(p : vec2f) -> vec2f { let q = p / squeeze(p); return vec2f(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5); }
+// 阴影图中间放大、边上缩小。很小一块里可以当成直的：算好这一点在哪里、往两个方向挪会变多少，旁边的点乘加两下就有
+struct Patch { uv : vec2f, x : vec2f, y : vec2f };
+fn patchAt(p : vec2f) -> Patch {
+  let s = squeeze(p); let k = 1.0 / s;
+  let long = max((s - 0.15) / 0.85, 0.0001);
+  let bend = p * p * p * (0.85 * k * k / (long * long * long));
+  let half_ = vec2f(0.5, -0.5);
+  return Patch(p * k * half_ + 0.5, (vec2f(k, 0.0) - p * bend.x) * half_, (vec2f(0.0, k) - p * bend.y) * half_);
+}
 struct Shade { lit : f32, thick : f32, near : f32 };   // 照到多少，光穿过了多厚的东西，阴影图在这里管不管用
 fn shadeAt(rel : vec3f, n : vec3f, sky : f32, g : f32, thin : bool, cover : f32) -> Shade {
   let dist = length(rel);
@@ -2097,30 +2140,44 @@ fn shadeAt(rel : vec3f, n : vec3f, sky : f32, g : f32, thin : bool, cover : f32)
   if (near <= 0.0) { return Shade(far, 0.4, 0.0); }
   let grow = squeeze(p.xy);
   let texel = 2.0 / l.jit.z * grow * mix(grow / 0.15, 1.0, 0.5);
+  let spot = patchAt(p.xy);
+  let start = vec2f(cos(g * 6.2831853), sin(g * 6.2831853));
   var soft = texel * 1.1;
   var thick = 0.0;
+  var dark = false;   // 周围全挡住了
   if (TIER >= 1 || thin) {
     let count = select(select(select(6, 4, TIER < 2), 3, TIER < 1), 8, thin && TIER >= 1);
     let reach = max(0.55 / l.jit.w, texel * 1.5);
-    var sum = 0.0; var hits = 0.0; var closest = 1.0;
+    let k = reach * inverseSqrt(f32(count));
+    var sum = 0.0; var hits = 0.0; var closest = 1.0; var e = start;
     for (var i = 0; i < count; i++) {
-      let uv = shadeUv(p.xy + petal(f32(i), f32(count), g) * reach);
-      let z = textureLoad(shadeTex, vec2i(uv * l.jit.z), 0);
+      let o = e * (sqrt(f32(i) + 0.5) * k);
+      let z = textureLoad(shadeTex, vec2i((spot.uv + spot.x * o.x + spot.y * o.y) * l.jit.z), 0);
       if (z < p.z) { sum += p.z - z; hits += 1.0; closest = min(closest, p.z - z); }
+      e = spin(e);
     }
     thick = sum / f32(count) * SHADE_DEEP;
     if (TIER >= 1) {
       if (hits == 0.0) { return Shade(mix(far, 1.0, near), 0.0, near); }
       // 影子的边有多虚，看挡光的东西有多远；远近都有时以近的为主，墙根的影子才是实的
       soft = clamp(mix(sum / hits, closest, 0.8) * SHADE_DEEP * 0.045 * (3.0 - 2.0 * cover), 0.0, 0.5) / l.jit.w;
-      if (TIER >= 2 && hits == f32(count) && soft < reach * 0.7) { return Shade(mix(far, 0.0, near), thick, near); }   // 周围全挡住了
+      dark = hits == f32(count);
+      if (TIER >= 2 && dark && soft < reach * 0.7) { return Shade(mix(far, 0.0, near), thick, near); }
     }
   }
   let radius = max(soft, texel * 1.1);
-  let count = select(select(14, 12, TIER < 2), 5, TIER < 1);
-  var lit = 0.0;
-  for (var i = 0; i < count; i++) { lit += textureSampleCompareLevel(shadeTex, cmp, shadeUv(p.xy + petal(f32(i), f32(count), g) * radius), p.z); }
-  lit /= f32(count);
+  // 半影宽就多取几个点，窄的时候几个点就盖满了
+  let most = select(14.0, 12.0, TIER < 2);
+  let count = select(i32(ceil(clamp(most * 0.4 * radius / texel, 6.0, most))), 5, TIER < 1);
+  let k = radius * inverseSqrt(f32(count));
+  var lit = 0.0; var taken = 0.0; var e = start;
+  for (var i = 0; i < count; i++) {   // 从外圈往里取：周围全挡住、外圈也都照不到时，里面不用再看
+    let o = e * (sqrt(f32(count - i) - 0.5) * k);
+    lit += textureSampleCompareLevel(shadeTex, cmp, spot.uv + spot.x * o.x + spot.y * o.y, p.z);
+    taken += 1.0; e = spin(e);
+    if (dark && i == 4 && lit <= 0.0) { break; }
+  }
+  lit /= taken;
   let crisp = 0.35 * clamp(1.0 - soft / (texel * 1.1), 0.0, 1.0);   // 半影很窄时，把模糊的边收紧
   return Shade(mix(far, ramp(crisp, 1.0 - crisp, lit), near), thick, near);
 }
@@ -2130,22 +2187,25 @@ fn contact(rel : vec3f, g : f32) -> f32 {
   let a = l.still * vec4f(rel, 1.0);
   let b = l.still * vec4f(rel + l.light.xyz * (0.35 + dist * 0.035), 1.0);
   if (b.w < NEAR) { return 1.0; }
-  let s0 = vec3f(a.xy / a.w, NEAR / a.w); let s1 = vec3f(b.xy / b.w, NEAR / b.w);
-  for (var i = 0; i < 10; i++) {
-    let s = mix(s0, s1, (f32(i) + 0.3 + g * 0.7) / 10.0);
-    let uv = s.xy * vec2f(0.5, -0.5) + 0.5;
-    if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0))) { return 1.0; }
-    let z = textureLoad(deep, vec2i(uv * l.size.xy), 0);
-    let gap = ahead(s.z) - ahead(z);
-    if (z > 0.0 && !isHand(z) && gap > 0.012 * dist * 0.15 + 0.004 && gap < 0.25 + dist * 0.06) { return 0.0; }
+  let half_ = vec2f(0.5, -0.5) * l.size.xy; let mid = l.size.xy * 0.5;
+  let s0 = vec3f(a.xy / a.w * half_ + mid, 1.0 / a.w); let s1 = vec3f(b.xy / b.w * half_ + mid, 1.0 / b.w);
+  let long = max(abs(s1.x - s0.x), abs(s1.y - s0.y));
+  let count = i32(clamp(ceil(long * 0.4), 3.0, 10.0));
+  let low = 0.0018 * dist + 0.004; let high = 0.25 + dist * 0.06;
+  for (var i = 0; i < count; i++) {
+    let s = mix(s0, s1, (f32(i) + 0.3 + g * 0.7) / f32(count));
+    if (any(s.xy < vec2f(0.0)) || any(s.xy >= l.size.xy)) { return 1.0; }
+    let z = textureLoad(deep, vec2i(s.xy), 0);
+    let gap = 1.0 / s.z - NEAR / max(z, 0.0000001);
+    if (gap > low && gap < high && !isHand(z)) { return 0.0; }
   }
   return 1.0;
 }
 fn around(n : vec3f) -> vec3f {   // 从各个方向来的天光
   let w = n * n;
-  let x = textureLoad(lampTex, vec2i(select(3, 2, n.x >= 0.0), 0), 0).rgb;
-  let y = textureLoad(lampTex, vec2i(select(5, 4, n.y >= 0.0), 0), 0).rgb;
-  let z = textureLoad(lampTex, vec2i(select(7, 6, n.z >= 0.0), 0), 0).rgb;
+  let x = lampRow[select(3, 2, n.x >= 0.0)].rgb;
+  let y = lampRow[select(5, 4, n.y >= 0.0)].rgb;
+  let z = lampRow[select(7, 6, n.z >= 0.0)].rgb;
   return x * w.x + y * w.y + z * w.z;
 }
 const FIRE = vec3f(1.0, 0.56, 0.29);
@@ -2197,14 +2257,14 @@ fn trace(rel : vec3f, d : vec3f, g : f32, steps : i32) -> vec3f {
   let run = s1 - s0;
   let stop = min(1.0, min(select(1.0, (sign(run.x) - s0.x) / run.x, abs(run.x) > 0.00001), select(1.0, (sign(run.y) - s0.y) / run.y, abs(run.y) > 0.00001)));
   s1 = s0 + run * max(stop, 0.0);
-  var was = 0.0;
+  var was = 0.0; var wasFar = ahead(s0.z);
   for (var i = 0; i < steps; i++) {
     let q = (f32(i) + g) / f32(steps);
     let t = q * q * 0.7 + q * 0.3;
     let s = mix(s0, s1, t);
     let z = textureLoad(deep, vec2i(clamp(s.xy * vec2f(0.5, -0.5) + 0.5, vec2f(0.0), vec2f(0.9999)) * l.size.xy), 0);
-    let gap = ahead(s.z) - ahead(z);
-    if (z > s.z && !isHand(z) && gap < 1.0 + abs(ahead(s.z) - ahead(mix(s0, s1, was).z)) * 1.6) {
+    let far = ahead(s.z);
+    if (z > s.z && !isHand(z) && far - ahead(z) < 1.0 + abs(far - wasFar) * 1.6) {
       var lo = was; var hi = t;
       for (var k = 0; k < 5; k++) {
         let mid = (lo + hi) * 0.5;
@@ -2215,7 +2275,7 @@ fn trace(rel : vec3f, d : vec3f, g : f32, steps : i32) -> vec3f {
       let side = min(e, 1.0 - e);
       return vec3f(e, smoothstep(0.0, 0.06, min(side.x, side.y)));
     }
-    was = t;
+    was = t; wasFar = far;
   }
   return vec3f(0.0);
 }
@@ -2289,7 +2349,7 @@ fn nightSight(c : vec3f, sky : f32, block : f32) -> vec3f {   // 夜里眼睛分
   var wade = 0.0;   // 顺着阳光要穿过多少水
   if (!nether) {
     wade = soaked(rel);
-    let beam = textureLoad(lampTex, vec2i(0, 0), 0).rgb;
+    let beam = lampRow[0].rgb;
     let nl = dot(n, l.light.xyz);
     let cover = cloudShade(rel);
     if (lum(beam) > 0.0005 && (nl > 0.0 || leafy > 0.0)) {
@@ -2329,7 +2389,7 @@ fn nightSight(c : vec3f, sky : f32, block : f32) -> vec3f {   // 夜里眼睛分
   }
   if (!hand) {
     if (l.eye.z > 0.0) { if (rel.y < l.eye.z) { out *= dyed(dist) * exp(-0.05 * max(dist - 50.0, 0.0)); } } else if (!nether) { out = edgeFog(out, rel, d); }
-    if (u.extra.x > 0.0) {   // 新出现的区块慢慢显出来
+    if (l.tile.z > 0.5) {   // 新出现的区块慢慢显出来
       let at = vec3i(floor((rel + u.camPos.xyz - n * 0.25) / 16.0));
       let t = textureLoad(born, vec3i(at.x & 127, clamp(at.y + 4, 0, 23), at.z & 127), 0).r;
       if (t > 0.0 && u.camPos.w > t - 1.0) { out = mix(select(skyGlow(normalize(vec3f(d.x, max(d.y, 0.012), d.z))), NETHER * 0.09, nether), out, clamp((u.camPos.w - t) / u.extra.x, 0.0, 1.0)); }
@@ -2376,10 +2436,42 @@ fn lifted(p : vec3f) -> f32 {
   let calm = smoothstep(0.6, 4.5, length(rel.xz));
   return min(part_ * 1.4, 1.0) * mix(calm, 1.0, smoothstep(0.4, 1.6, abs(rel.y)));
 }
+// 噪声在这一点是多少（x），往两个方向每格变多少（yz）。一次取四个点，自己在中间插值
+fn feel(p : vec2f, wide : f32) -> vec3f {
+  let at = p * (256.0 / wide) - 0.5; let i = floor(at); let f = at - i;
+  let q = textureGather(0, mottle, wrapS, (i + 1.0) / 256.0);
+  let s = f * f * (3.0 - 2.0 * f); let ds = 6.0 * f * (1.0 - f) * (256.0 / wide);
+  let near = mix(q.w, q.z, s.x); let far = mix(q.x, q.y, s.x);
+  return vec3f(mix(near, far, s.y), mix(q.z - q.w, q.y - q.x, s.y) * ds.x, (far - near) * ds.y);
+}
+// 水面往两个方向的坡度：直接把 heave 里的式子求导，不用在旁边再算两遍
 fn slopeAt(p : vec2f, count : i32) -> vec2f {
-  let h = 0.09;
-  let c = heave(p, count);
-  return vec2f(heave(p + vec2f(h, 0.0), count) - c, heave(p + vec2f(0.0, h), count) - c) / h;
+  let t = u.camPos.w;
+  var way = vec2f(0.866, 0.5);
+  var k = 1.9; var a = 0.5; var sum = vec2f(0.0);
+  for (var i = 0; i < count; i++) {
+    let n = feel(p + vec2f(0.0, t * 0.18), 128.0 / f32(1 << u32(i)));
+    let q = dot(way, p) * k + t * sqrt(k) * 1.25 + n.x * 9.0;
+    sum += (0.5 + 0.5 * sin(q)) * cos(q) * a * (way * k + n.yz * 9.0);
+    a *= 0.52; k *= 1.72;
+    way = vec2f(way.x * -0.737 - way.y * 0.676, way.x * 0.676 + way.y * -0.737);
+  }
+  return sum * (0.35 + 1.1 * textureSampleLevel(mottle, wrapS, (p + vec2f(t * 0.1)) / 512.0, 0.0).g);
+}
+// 水面在这一点鼓起来还是凹下去：同一个式子再求一次导
+fn bulgeAt(p : vec2f, count : i32) -> f32 {
+  let t = u.camPos.w;
+  var way = vec2f(0.866, 0.5);
+  var k = 1.9; var a = 0.5; var sum = 0.0;
+  for (var i = 0; i < count; i++) {
+    let n = feel(p + vec2f(0.0, t * 0.18), 128.0 / f32(1 << u32(i)));
+    let q = dot(way, p) * k + t * sqrt(k) * 1.25 + n.x * 9.0;
+    let g = way * k + n.yz * 9.0; let s = sin(q); let c = cos(q);
+    sum += (0.5 * c * c - (0.5 + 0.5 * s) * s) * dot(g, g) * a;
+    a *= 0.52; k *= 1.72;
+    way = vec2f(way.x * -0.737 - way.y * 0.676, way.x * 0.676 + way.y * -0.737);
+  }
+  return sum * (0.35 + 1.1 * textureSampleLevel(mottle, wrapS, (p + vec2f(t * 0.1)) / 512.0, 0.0).g);
 }
 fn ripple(p : vec2f) -> vec2f {   // 雨点落在积水里的细波
   let a = textureSampleLevel(mottle, wrapS, p / 4.0 + vec2f(u.camPos.w * 0.31, 0.0), 0.0).rb;
@@ -2393,11 +2485,11 @@ fn seaTint() -> vec3f { return mix(vec3f(0.75, 1.0, 1.0), vec3f(1.05, 1.0, 0.62)
 // 隔着水看东西：红色先没了，远处越来越蓝。整体变暗由雾来算，这里只管颜色
 fn dyed(far : f32) -> vec3f { let k = exp(-seaLoss() * min(far, 48.0) * 0.5); return k / max(lum(k), 0.00001); }
 // 水里散开的阳光：朝阳和晚霞的红光本来就传不远，颜色收一收，不然整片水发黄发脏
-fn beamIn() -> vec3f { let b = textureLoad(lampTex, vec2i(0, 0), 0).rgb; return mix(vec3f(lum(b)) * vec3f(0.85, 1.0, 1.15), b, 0.35 + 0.65 * smoothstep(0.1, 0.5, l.light.y)); }
+fn beamIn() -> vec3f { let b = lampRow[0].rgb; return mix(vec3f(lum(b)) * vec3f(0.85, 1.0, 1.15), b, 0.35 + 0.65 * smoothstep(0.1, 0.5, l.light.y)); }
 // 朝一个方向一直看到底，水是什么颜色
 fn abyss(d : vec3f, sky : f32) -> vec3f {
   let loss = seaLoss();
-  let mean = textureLoad(lampTex, vec2i(8, 0), 0).rgb; let beam = beamIn();
+  let mean = lampRow[8].rgb; let beam = beamIn();
   return (mean * 0.45 + beam * 0.55 * lobe(dot(d, l.light.xyz), 0.35)) * sky * sky * 0.016 / (loss * (1.0 + 0.5 * max(-d.y, 0.0))) * seaTint() * 1.35;
 }
 // 水面把阳光聚成一条条晃动的亮纹。depth = 在水下多深（顺着阳光量）
@@ -2409,10 +2501,7 @@ fn caustic(at : vec2f, depth : f32) -> f32 {
   let k = clamp(1.0 - abs(a - b) * 7.0, 0.0, 1.0);
   var c = 0.6 + 3.0 * k * k * k;
   if (TIER >= 2) {
-    let count = select(2, 3, TIER >= 3);
-    let h = 0.22;
-    let bulge = (heave(at + vec2f(h, 0.0), count) + heave(at - vec2f(h, 0.0), count) + heave(at + vec2f(0.0, h), count) + heave(at - vec2f(0.0, h), count) - 4.0 * heave(at, count)) / (h * h);
-    let focus = 1.0 / max(abs(1.0 + bulge * 0.05 * min(depth, 4.0)), 0.16);
+    let focus = 1.0 / max(abs(1.0 + bulgeAt(at, select(2, 3, TIER >= 3)) * 0.05 * min(depth, 4.0)), 0.16);
     c = mix(c, clamp(focus * focus, 0.25, 7.0) * 0.72, 0.5);   // 高、极致：再加上跟着水面波纹走的
   }
   return mix(1.0, c, clamp(depth * 1.5, 0.0, 1.0) * clamp(l.light.y * 3.0, 0.0, 1.0) * exp(-depth * 0.03));
@@ -2420,7 +2509,7 @@ fn caustic(at : vec2f, depth : f32) -> f32 {
 // 这一点顺着阳光往上，要穿过多少水。低、中两档没有水面的图，镜头在水里时按头顶的水面算
 fn soaked(rel : vec3f) -> f32 {
   let under = l.eye.z > 0.0;
-  if (TIER >= 2) {
+  if (TIER >= 2 && l.tile.w > 0.5) {
     let p = (l.shade * vec4f(rel, 1.0)).xyz;
     if (l.light.y > 0.0 && max(abs(p.x), abs(p.y)) < 0.97) { return max((p.z - textureLoad(wetTex, vec2i(shadeUv(p.xy) * vec2f(textureDimensions(wetTex))), 0)) * SHADE_DEEP, 0.0); }
   }
@@ -2509,7 +2598,7 @@ struct WetCast { @builtin(position) pos : vec4f, @location(0) @interpolate(flat)
     var seen = NETHER * 0.1;
     var shine = vec3f(0.0);
     if (nether) { light += NETHER * 1.4; } else {
-      let beam = textureLoad(lampTex, vec2i(0, 0), 0).rgb * cloudShade(rel);
+      let beam = lampRow[0].rgb * cloudShade(rel);
       let s = shadeAt(rel, n0, sky, g, false, 1.0).lit * smoothstep(0.0, 0.13, sky);
       light += beam * s * (0.25 + 0.75 * max(dot(n0, l.light.xyz), 0.0));
       shine = beam * s * glint(n0, -d, 0.16, vec3f(0.04));
@@ -2540,8 +2629,10 @@ struct WetCast { @builtin(position) pos : vec4f, @location(0) @interpolate(flat)
     var at = v.world.xz;
     if (stream > 0.01) { at -= down / stream * u.camPos.w * 1.4 * clamp(stream * 4.0, 0.0, 1.0); }
     if (TIER >= 2 && !under && dist < 40.0) { at += d.xz / max(-d.y, 0.25) * (0.5 - heave(at, 2)) * 0.13; }   // 高的地方挡住低的地方
-    let s = slopeAt(at, count) * mix(0.012, 0.05 + 0.07 * l.wet.x, sky) * calm + ripple(v.world.xz) * 0.14 * l.wet.x * sky * calm;
-    n = normalize(up - vec3f(s.x, 0.0, s.y)) * flat;
+    let s = slopeAt(at, count) * mix(0.012, 0.05 + 0.07 * l.wet.x, sky) * calm;
+    var drops = vec2f(0.0);
+    if (l.wet.x > 0.0) { drops = ripple(v.world.xz) * 0.14 * l.wet.x * sky * calm; }
+    n = normalize(up - vec3f(s.x + drops.x, 0.0, s.y + drops.y)) * flat;
   } else {
     let along = normalize(vec3f(n0.z, 0.0, -n0.x));
     let s = slopeAt(vec2f(dot(v.world, along), v.world.y + u.camPos.w * 2.2) * vec2f(1.3, 0.7), count) * 0.045 * calm;
@@ -2560,7 +2651,7 @@ struct WetCast { @builtin(position) pos : vec4f, @location(0) @interpolate(flat)
   var shown = textureLoad(behind, px2, 0).rgb;
   let look = -d;
   let nv = clamp(dot(n, look), 0.0, 1.0);
-  let beam = textureLoad(lampTex, vec2i(0, 0), 0).rgb * select(1.0, 0.0, nether);
+  let beam = lampRow[0].rgb * select(1.0, 0.0, nether);
   let cover = cloudShade(rel);
   var lit = 0.0;
   if (lum(beam) > 0.0005) { lit = shadeAt(rel, n0, sky, g, false, cover).lit * smoothstep(0.0, 0.13, sky); }
@@ -2586,7 +2677,7 @@ struct WetCast { @builtin(position) pos : vec4f, @location(0) @interpolate(flat)
     }
   } else { seen = select(skyAt(normalize(vec3f(r.x, max(r.y, 0.004), r.z)), false), NETHER * 0.09, nether) * sky * sky; }
   if (TIER >= 2 && f > 0.01) {
-    let t = trace(rel + n0 * 0.02, r, g, select(20, 28, TIER >= 3));
+    let t = trace(rel + n0 * 0.02, r, g, select(select(20, 28, TIER >= 3), 10, f < 0.05));   // 低头看脚边的水，倒影淡得几乎看不见，粗略找一下就行
     if (t.z > 0.0) {
       let q = vec2i(t.xy * l.size.xy);
       var c = textureLoad(behind, q, 0).rgb; var sure = t.z;
@@ -2618,6 +2709,9 @@ struct WetCast { @builtin(position) pos : vec4f, @location(0) @interpolate(flat)
   if (!nether && !under) { out = edgeFog(out, rel, d); }
   return vec4f(out, 1.0);
 }
+// 画水之前，把水后面的画面和远近铺进来
+struct Under { @location(0) c : vec4f, @builtin(frag_depth) z : f32 };
+@fragment fn lfUnder(v : Sky) -> Under { let px = vec2i(v.pos.xy); return Under(textureLoad(behind, px, 0), textureLoad(deep, px, 0)); }
 // 史莱姆、刷怪笼里转的怪这些半透明的
 @fragment fn lfGel(v : Thin) -> @location(0) vec4f {
   let n = facing(v.world);
@@ -2627,7 +2721,7 @@ struct WetCast { @builtin(position) pos : vec4f, @location(0) @interpolate(flat)
   let sky = v.light.x;
   var light = FIRE * 6.0 * fireFall(v.light.y, sky, 1.0) + 0.08;
   if (l.wet.w > 0.5) { light += NETHER * 1.4; } else {
-    light += around(n) * sky * sky + textureLoad(lampTex, vec2i(0, 0), 0).rgb * smoothstep(0.9, 0.967, sky) * (0.35 + 0.65 * max(dot(n, l.light.xyz), 0.0));
+    light += around(n) * sky * sky + lampRow[0].rgb * smoothstep(0.9, 0.967, sky) * (0.35 + 0.65 * max(dot(n, l.light.xyz), 0.0));
   }
   var c = toLinear(p.rgb);
   var a = p.a;
@@ -2648,7 +2742,7 @@ struct WetCast { @builtin(position) pos : vec4f, @location(0) @interpolate(flat)
   let t = textureSampleLevel(dropTex, samp, v.uv, v.layer, 0.0);
   if (t.a * v.tint.x < 0.1) { discard; }
   let snow = v.layer == 1u;
-  let c = textureLoad(lampTex, vec2i(8, 0), 0).rgb * select(1.3, 2.2, snow) + FIRE * v.light.y * v.light.y * 0.8;
+  let c = lampRow[8].rgb * select(1.3, 2.2, snow) + FIRE * v.light.y * v.light.y * 0.8;
   return vec4f(c * select(vec3f(1.0), toLinear(t.rgb), snow), t.a * v.tint.x * select(0.22, 0.8, snow));
 }
 @fragment fn lfBolt(v : Thin) -> @location(0) vec4f { return vec4f(vec3f(1.6, 1.8, 2.6) * 4.0, 0.3); }
@@ -2683,6 +2777,7 @@ struct WetCast { @builtin(position) pos : vec4f, @location(0) @interpolate(flat)
 
 // ==================== 空气里的雾、光柱，水下和熔岩里 ====================
 @group(2) @binding(9) var veilTex : texture_2d<f32>;
+@group(2) @binding(13) var veilFar : texture_2d<f32>;   // 雾那张图上的每一点看到的东西有多远
 fn airNow(y : f32) -> vec2f {   // 某个高度的空气：x 让远处发蓝的，y 让太阳周围发亮的雾
   let high = exp2(min((vec2f(93.0, 72.0) - y) / vec2f(34.0, 11.0), vec2f(0.0)));
   return high * ramp(38.0, 63.0, y) * vec2f(0.00042, l.more.y * mix(l.hue.w, 0.8 + 0.2 * l.hue.w, l.wet.x));
@@ -2701,8 +2796,10 @@ fn lampMist(d : vec3f, far : f32, g : f32) -> vec3f {
   let size = vec3f(textureDimensions(flood));
   let long = min(far, 46.0);
   var sum = vec3f(0.0); var t0 = 0.0;
-  for (var i = 0; i < 14; i++) {
-    let t1 = long * pow((f32(i) + 1.0) / 14.0, 1.5);
+  let count = i32(ceil(5.0 + 9.0 * long / 46.0));   // 看到的东西近，就少走几步
+  for (var i = 0; i < count; i++) {
+    let q0 = (f32(i) + 1.0) / f32(count);
+    let t1 = long * q0 * sqrt(q0);
     let p = d * mix(t0, t1, g);
     let q = abs(p - l.box.xyz) / size * 2.0;
     let c = textureSampleLevel(flood, wrapS, (p + u.camPos.xyz + vec3f(0.0, 64.0, 0.0)) / size, 0.0).rgb;
@@ -2721,7 +2818,12 @@ fn rainbow(d : vec3f) -> vec3f {
   let a = acos(clamp(-dot(d, l.sun.xyz), -1.0, 1.0)) * 57.29578;
   return hues((a - 40.0) / 2.7) + hues((53.8 - a) / 3.6) * 0.2 + 0.07 * (1.0 - smoothstep(34.0, 41.0, a));
 }
-@fragment fn lfAir(v : Sky) -> @location(0) vec4f {
+struct Air { @location(0) c : vec4f, @location(1) far : f32 };
+@fragment fn lfAir(v : Sky) -> Air {
+  let px = min(vec2i(v.pos.xy) * 2 + vec2i((i32(l.walk.w) & 3) >> 1, i32(l.walk.w) & 1), vec2i(l.size.xy) - 1);
+  return Air(airSeen(v), min(ahead(textureLoad(deep, px, 0)), 60000.0));
+}
+fn airSeen(v : Sky) -> vec4f {
   let edge = vec2i(l.size.xy) - 1;
   let odd = i32(l.walk.w) & 3;
   let px = min(vec2i(v.pos.xy) * 2 + vec2i(odd >> 1, odd & 1), edge);
@@ -2733,8 +2835,8 @@ fn rainbow(d : vec3f) -> vec3f {
   let g = grain(v.pos.xy + 17.0);
   if (isHand(z)) { return vec4f(0.0, 0.0, 0.0, 1.0); }
   if (u.fog.w > 1.5) { let keep = exp(-max(far - 0.3, 0.0) * 1.6); return vec4f(vec3f(1.5, 0.28, 0.02) * (1.0 - keep), keep); }   // 熔岩里
-  let beam = textureLoad(lampTex, vec2i(0, 0), 0).rgb;
-  let mean = textureLoad(lampTex, vec2i(8, 0), 0).rgb;
+  let beam = lampRow[0].rgb;
+  let mean = lampRow[8].rgb;
   let c = dot(d, l.light.xyz);
   let a0 = (l.shade * vec4f(0.0, 0.0, 0.0, 1.0)).xyz;
   let a1 = (l.shade * vec4f(d, 1.0)).xyz - a0;
@@ -2745,6 +2847,7 @@ fn rainbow(d : vec3f) -> vec3f {
     let step_ = long / f32(count);
     var left = vec3f(1.0); var sum = vec3f(0.0);
     let gone = exp(-loss * step_);
+    let sunlit = sun_ * ((0.55 * lobe(c, 0.55) + 0.45 * lobe(c, 0.1)) * 2.2);
     for (var i = 0; i < count; i++) {
       let t = (f32(i) + g) * step_;
       let p = a0 + a1 * t;
@@ -2755,7 +2858,7 @@ fn rainbow(d : vec3f) -> vec3f {
       }
       let s = (d * t).xz + u.camPos.xz + l.light.xz / max(l.light.y, 0.2) * depth_;
       let rays = ramp(0.42, 0.62, textureSampleLevel(mottle, wrapS, s / 48.0 + u.camPos.w * 0.006, 0.0).r * 0.65 + textureSampleLevel(mottle, wrapS, s / 24.0 - u.camPos.w * 0.008, 0.0).b * 0.35) * 1.5 + 0.2;
-      sum += left * (sun_ * lit * rays * exp(-loss * depth_ * 0.6) * (0.55 * lobe(c, 0.55) + 0.45 * lobe(c, 0.1)) * 2.2 + mean * 0.45 * l.eye.x * exp(-loss * max(l.eye.z - d.y * t, 0.0) * 0.5));
+      sum += left * (sunlit * lit * rays * exp(-loss * depth_ * 0.6) + mean * 0.45 * l.eye.x * exp(-loss * max(l.eye.z - d.y * t, 0.0) * 0.5));
       left *= gone;
     }
     // 灯火把旁边的水照亮
@@ -2769,16 +2872,21 @@ fn rainbow(d : vec3f) -> vec3f {
   }
   // 地面上：从镜头往远处走，没被挡住的地方被太阳照亮，就有了光柱
   let long = min(far, 320.0);
-  let count = select(select(18, 12, TIER < 2), 8, TIER < 1);
+  // 近处的东西前面没多少空气，少走几步；远处的走满。离镜头一样远的那一段，步子一样密
+  let most = select(select(18.0, 12.0, TIER < 2), 8.0, TIER < 1);
+  let share = sqrt(long / 320.0);
+  let count = i32(ceil(max(most * min(0.16 + 0.84 * share, 1.0), 4.0)));
   // 露天的地方才有雾。远处的东西和它背后的天空要一样，不然看得出轮廓
   let outside = smoothstep(0.0, 0.35, l.eye.x);
   let open = select(mix(max(textureLoad(sheetB, px, 0).z, l.eye.x), outside, ramp(40.0, 110.0, far)), outside, z <= 0.0);
   let cover = cloudShade(d * min(long, 60.0));
   let damp = l.scene.y * (1.0 - 0.9 * open);   // 洞里薄薄的一层雾，远处看得出深浅
   let gloom = vec3f(0.50, 0.70, 1.0) * 0.022 * (0.5 + l.more.z) + FIRE * l.eye.y * l.eye.y * 0.05;
+  let paleWay = (0.62 * lobe(c, 0.72) + 0.38 * lobe(c, 0.1)) * 1.9; let dustWay = (0.5 * lobe(c, 0.6) + 0.5 / (4.0 * PI)) * 2.4;   // 往这个方向散射多少，一条视线上都一样
   var left = vec3f(1.0); var sum = vec3f(0.0); var t0 = 0.0;
   for (var i = 0; i < count; i++) {
-    let t1 = long * pow((f32(i) + 1.0) / f32(count), 1.45);
+    let q0 = (f32(i) + 1.0) / f32(count);
+    let t1 = long * q0 * sqrt(q0);
     let step_ = t1 - t0;
     let t = t0 + step_ * g;
     t0 = t1;
@@ -2799,7 +2907,7 @@ fn rainbow(d : vec3f) -> vec3f {
     var shade = cover;
     if (TIER >= 2 && l.cloud.w > 0.5) { shade = mix(1.0, gapAt(at + u.camPos.xyz, 1.0), 0.85); }   // 云缝里漏下来的光
     let dust = sand * vec3f(0.98, 0.78, 0.5);
-    let here = beam * shade * lit * (blue / (4.0 * PI) * 2.0 + pale * (0.62 * lobe(c, 0.72) + 0.38 * lobe(c, 0.1)) * 1.9 + dust * (0.5 * lobe(c, 0.6) + 0.5 / (4.0 * PI)) * 2.4) + mean * (blue + pale + dust * 1.3) * open * open + damp * 0.011 * gloom;
+    let here = beam * shade * lit * (blue / (4.0 * PI) * 2.0 + pale * paleWay + dust * dustWay) + mean * (blue + pale + dust * 1.3) * open * open + damp * 0.011 * gloom;
     sum += left * here * (1.0 - gone) / loss;
     left *= gone;
   }
@@ -2808,22 +2916,53 @@ fn rainbow(d : vec3f) -> vec3f {
   if (l.scene.z > 0.005) { sum += rainbow(d) * beam * l.scene.z * 0.045 * smoothstep(60.0, 300.0, far) * smoothstep(-0.12, 0.05, d.y) * open; }
   return vec4f(sum, lum(left));
 }
-// 把半分辨率的雾放大盖上去：只用深度差不多的那几点，物体边缘才不会发虚
+// 把半分辨率的雾放大盖上去：只用深度差不多的那几点，物体边缘才不会发虚。
+// 周围 4 x 4 个点都在同一个面上时（大多数地方），取 4 次就够；靠近边缘才一个个看
 @fragment fn lfVeil(v : Sky) -> @location(0) vec4f {
-  let px = vec2i(v.pos.xy);
-  let z = ahead(textureLoad(deep, px, 0));
+  let z = min(ahead(textureLoad(deep, vec2i(v.pos.xy), 0)), 60000.0);
   let p = v.pos.xy * 0.5 - 0.5;
-  let base = vec2i(floor(p));
-  let edge = vec2i(textureDimensions(veilTex)) - 1;
-  let full = vec2i(l.size.xy) - 1;
+  let size = 1.0 / vec2f(textureDimensions(veilTex));
+  let base = floor(p); let f = p - base;
+  if (TIER < 2) {
+    let q = textureGather(0, veilFar, fine, (base + 1.0) * size);
+    let w0 = exp(-0.7 * f * f); let w1 = exp(-0.7 * (1.0 - f) * (1.0 - f));
+    if (max(max(q.x, q.y), max(q.z, q.w)) - min(min(q.x, q.y), min(q.z, q.w)) < 0.1 * z) { return textureSampleLevel(veilTex, fine, (base + 0.5 + w1 / (w0 + w1)) * size, 0.0); }
+    let w = vec4f(w0.x * w1.y, w1.x * w1.y, w1.x * w0.y, w0.x * w0.y) * (exp(-abs(q - z) * 4.0 / (0.5 + z * 0.1)) + 0.0001);
+    let at = vec2i(base); let edge = vec2i(textureDimensions(veilTex)) - 1;
+    return (textureLoad(veilTex, clamp(at + vec2i(0, 1), vec2i(0), edge), 0) * w.x + textureLoad(veilTex, clamp(at + 1, vec2i(0), edge), 0) * w.y
+      + textureLoad(veilTex, clamp(at + vec2i(1, 0), vec2i(0), edge), 0) * w.z + textureLoad(veilTex, clamp(at, vec2i(0), edge), 0) * w.w) / dot(w, vec4f(1.0));
+  }
+  // 四块，每块四个点：a 左上 b 右上 c 左下 d 右下
+  let a = textureGather(0, veilFar, fine, base * size); let b = textureGather(0, veilFar, fine, (base + vec2f(2.0, 0.0)) * size);
+  let c = textureGather(0, veilFar, fine, (base + vec2f(0.0, 2.0)) * size); let d = textureGather(0, veilFar, fine, (base + 2.0) * size);
+  let ia = 1.0 / a; let ib = 1.0 / b; let ic = 1.0 / c; let id = 1.0 / d;
+  let all = (ia + ib + ic + id) * 0.25;
+  let mid = dot(all, vec4f(0.25));
+  let side = vec4f(-0.5, 0.5, 0.5, -0.5) * dot(all, vec4f(-0.5, 0.5, 0.5, -0.5)); let down = vec4f(0.5, 0.5, -0.5, -0.5) * dot(all, vec4f(0.5, 0.5, -0.5, -0.5));
+  let flat_ = mid + side + down; let gx = 2.0 * side.y; let gy = 2.0 * down.x;
+  let off = max(max(abs(ia - flat_ + gx + gy), abs(ib - flat_ - gx + gy)), max(abs(ic - flat_ + gx - gy), abs(id - flat_ - gx - gy)));
   var sum = vec4f(0.0); var weight = 0.0;
-  let wide = select(1, 0, TIER < 2);
-  for (var y = -wide; y <= 1 + wide; y++) { for (var x = -wide; x <= 1 + wide; x++) {
-    let c = clamp(base + vec2i(x, y), vec2i(0), edge);
-    let off = vec2f(c) - p;
-    let w = exp(-dot(off, off) * 0.7) * (exp(-abs(ahead(textureLoad(deep, min(c * 2, full), 0)) - z) * 4.0 / (0.5 + z * 0.1)) + 0.0001);
-    sum += textureLoad(veilTex, c, 0) * w; weight += w;
-  } }
+  if (max(max(max(off.x, off.y), max(off.z, off.w)), abs(1.0 / z - mid) * 0.5) < 0.05 * mid) {
+    for (var i = 0; i < 4; i++) {
+      let c = vec2f(f32(i & 1), f32(i >> 1)) * 2.0 - 1.0;
+      let at = f - c;
+      let w0 = exp(-0.7 * at * at); let w1 = exp(-0.7 * (1.0 - at) * (1.0 - at));
+      let w = (w0.x + w1.x) * (w0.y + w1.y);
+      sum += textureSampleLevel(veilTex, fine, (base + c + 0.5 + w1 / (w0 + w1)) * size, 0.0) * w; weight += w;
+    }
+    return sum / weight;
+  }
+  let edge = vec2i(textureDimensions(veilTex)) - 1;
+  var far = array<vec4f, 4>(a, b, c, d);
+  for (var i = 0; i < 4; i++) {
+    let c = vec2i(i & 1, i >> 1) * 2 - 1; let at = f - vec2f(c);
+    let q = exp(-0.7 * vec4f(at * at, (1.0 - at) * (1.0 - at)));
+    let w = vec4f(q.x * q.w, q.z * q.w, q.z * q.y, q.x * q.y) * (exp(-abs(far[i] - z) * 4.0 / (0.5 + z * 0.1)) + 0.0001);
+    let o = vec2i(base) + c;
+    sum += textureLoad(veilTex, clamp(o + vec2i(0, 1), vec2i(0), edge), 0) * w.x + textureLoad(veilTex, clamp(o + 1, vec2i(0), edge), 0) * w.y
+      + textureLoad(veilTex, clamp(o + vec2i(1, 0), vec2i(0), edge), 0) * w.z + textureLoad(veilTex, clamp(o, vec2i(0), edge), 0) * w.w;
+    weight += dot(w, vec4f(1.0));
+  }
   return sum / weight;
 }
 
@@ -2833,7 +2972,7 @@ fn rainbow(d : vec3f) -> vec3f {
 @group(2) @binding(12) var moveTex : texture_2d<f32>;
 fn squash(a : vec3f) -> vec3f { let c = clamp(a, vec3f(0.0), vec3f(2000.0)); return c / (1.0 + lum(c)); }   // 夹一下：万一哪个像素算坏了，不会越传越大
 fn unsquash(c : vec3f) -> vec3f { return c / max(1.0 - lum(c), 0.0005); }
-fn opp(c : vec3f) -> vec3f { return vec3f(dot(c, vec3f(0.25, 0.5, 0.25)), dot(c, vec3f(0.5, 0.0, -0.5)), dot(c, vec3f(-0.25, 0.5, -0.25))); }
+fn opp(c : vec3f) -> vec3f { let s = 0.25 * (c.r + c.b); let h = 0.5 * c.g; return vec3f(h + s, 0.5 * (c.r - c.b), h - s); }
 fn unopp(c : vec3f) -> vec3f { return vec3f(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
 // 每帧画面都错开不到一个像素，和前面的几帧平均起来，边缘就平滑了。
 // 低档算光用的画面小一圈：每帧错开的位置不一样，几帧拼起来就能还原成大画面
@@ -2844,13 +2983,16 @@ fn unopp(c : vec3f) -> vec3f { return vec3f(c.x + c.y - c.z, c.x + c.z, c.x - c.
   let spot = (uv + l.jit.xy * vec2f(0.5, -0.5)) * l.size.xy;   // 这个像素落在小画面的哪里
   if (TIER < 1) { px = clamp(vec2i(spot), vec2i(0), edge); }
   var best = px; var top = -1.0;
-  var mixed = vec3f(0.0); var parts = 0.0; var trust = 0.0;
+  var mixed = vec3f(0.0); var parts = 0.0; var trust = 0.0; var now = vec3f(0.0);
   var lo = vec3f(99.0); var hi = vec3f(-99.0); var m1 = vec3f(0.0); var m2 = vec3f(0.0);
   for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
     let q = clamp(px + vec2i(x, y), vec2i(0), edge);
-    let z = textureLoad(deep, q, 0);
-    if (z > top) { top = z; best = q; }
+    if (((x ^ y) & 1) == 0) {   // 找附近最靠前的东西：中间和四个角就够了
+      let z = textureLoad(deep, q, 0);
+      if (z > top) { top = z; best = q; }
+    }
     let here = squash(textureLoad(nowTex, q, 0).rgb);
+    if ((x | y) == 0) { now = here; }
     let c = opp(here);
     lo = min(lo, c); hi = max(hi, c); m1 += c; m2 += c * c;
     if (TIER < 1) {   // 离得越近的那一点越可信
@@ -2859,7 +3001,6 @@ fn unopp(c : vec3f) -> vec3f { return vec3f(c.x + c.y - c.z, c.x + c.z, c.x - c.
       mixed += here * w; parts += w; trust = max(trust, w);
     }
   } }
-  var now = squash(textureLoad(nowTex, px, 0).rgb);
   if (TIER < 1) { now = mixed / parts; }
   var old = uv;
   var away = 0.0;   // 上一帧里离镜头多远
@@ -2919,12 +3060,14 @@ fn unopp(c : vec3f) -> vec3f { return vec3f(c.x + c.y - c.z, c.x + c.z, c.x - c.
   return vec4f(min(sum, vec3f(60.0)), 1.0);
 }
 @fragment fn lfUp(v : Sky) -> @location(0) vec4f {
-  let s = 1.0 / vec2f(textureDimensions(nowTex));
-  let c = v.ndc * vec2f(0.5, -0.5) + 0.5;
-  var sum = vec3f(0.0);
-  for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
-    sum += textureSampleLevel(nowTex, fine, c + vec2f(f32(x), f32(y)) * s, 0.0).rgb * f32((2 - abs(x)) * (2 - abs(y))) / 16.0;
-  } }
+  // 3 x 3 的柔化一共只碰到 4 x 4 个点：挑好位置，取四次就是同样的结果
+  let size = vec2f(textureDimensions(nowTex));
+  let c = (v.ndc * vec2f(0.5, -0.5) + 0.5) * size - 0.5;
+  let i = floor(c); let f = c - i;
+  let a = (i - 0.5 + (2.0 - f) / (3.0 - 2.0 * f)) / size; let b = (i + 1.5 + f / (1.0 + 2.0 * f)) / size;
+  let wa = (3.0 - 2.0 * f) * 0.25; let wb = (1.0 + 2.0 * f) * 0.25;
+  let sum = textureSampleLevel(nowTex, fine, a, 0.0).rgb * wa.x * wa.y + textureSampleLevel(nowTex, fine, vec2f(b.x, a.y), 0.0).rgb * wb.x * wa.y
+    + textureSampleLevel(nowTex, fine, vec2f(a.x, b.y), 0.0).rgb * wa.x * wb.y + textureSampleLevel(nowTex, fine, b, 0.0).rgb * wb.x * wb.y;
   return vec4f(sum, 0.62);
 }
 // Lottes 的色调曲线：亮的地方慢慢收住，中间调有对比
@@ -3211,7 +3354,9 @@ async function main() {
 
   if (!wasm.add_chunk || !wasm.look || !wasm.group_ptr || !wasm.section_count_ptr || !wasm.neighbor_ptr || !wasm.stamp_ptr || !wasm.move_batch || !wasm.form_of) return fail("程序版本不一致，请重新下载。");
   if (!navigator.gpu) return fail("此浏览器不支持 WebGPU。请使用新版 Chrome、Edge 或 Safari。");
-  const adapter = await navigator.gpu.requestAdapter();
+  let fast = false;   // 光影开着：有两块显卡的电脑请浏览器用快的那块
+  try { fast = JSON.parse(localStorage.getItem("voxel-dig-shaders"))?.on === 1; } catch {}
+  const adapter = await navigator.gpu.requestAdapter(fast ? { powerPreference: "high-performance" } : undefined);
   if (!adapter) return fail("没有可用的 GPU 适配器，请检查浏览器是否启用了硬件加速。");
   const device = await adapter.requestDevice();
   const ctx = canvas.getContext("webgpu");
@@ -12302,8 +12447,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   }
   // 各个编号的东西是什么种类。第一组是到处要用的，第二组是每一步自己的输入
   const LUX_FLOAT = { texture: {} }, LUX_DEPTH = { texture: { sampleType: "depth" } };
-  const LUX_ONE = [{ buffer: {} }, { sampler: {} }, { sampler: {} }, { sampler: { type: "comparison" } }, ...Array(4).fill(LUX_FLOAT), { texture: { viewDimension: "3d" } }, ...Array(3).fill(LUX_FLOAT), LUX_DEPTH, LUX_DEPTH];
-  const LUX_TWO = [...Array(3).fill(LUX_FLOAT), LUX_DEPTH, ...Array(3).fill(LUX_FLOAT), { texture: { viewDimension: "3d" } }, { texture: { viewDimension: "2d-array" } }, ...Array(4).fill(LUX_FLOAT)];
+  const LUX_ONE = [{ buffer: {} }, { sampler: {} }, { sampler: {} }, { sampler: { type: "comparison" } }, ...Array(4).fill(LUX_FLOAT), { texture: { viewDimension: "3d" } }, ...Array(3).fill(LUX_FLOAT), LUX_DEPTH, LUX_DEPTH, { buffer: {} }];
+  const LUX_TWO = [...Array(3).fill(LUX_FLOAT), LUX_DEPTH, ...Array(3).fill(LUX_FLOAT), { texture: { viewDimension: "3d" } }, { texture: { viewDimension: "2d-array" } }, ...Array(5).fill(LUX_FLOAT)];
   const ADD_OVER = { color: { srcFactor: "one", dstFactor: "src-alpha" }, alpha: { srcFactor: "zero", dstFactor: "one" } };
   async function buildLux(tier) {
     const F = GPUShaderStage.FRAGMENT, V = GPUShaderStage.VERTEX, HDR = "rgba16float", size = LUX_SIZES[tier];
@@ -12365,18 +12510,21 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     step("castItem", "lvItemCast", "lfThinCast", [], { ...cast, buffers: itemLayout });
     step("castBox", "lvBoxCast", "lfMobCast", [], { ...cast, buffers: boxLayout });
     step("castMob", "lvThinCast", "lfMobCast", [], { ...cast, buffers: plainLayout });
+    step("wipe", "vsSky", "lfWipe", [], { one: [12], depth: { format: "depth24plus", depthCompare: "always" } });
     if (size.pool) step("castWater", "lvWaterCast", "lfWaterCast", [], { ...cast, buffers: plainLayout });
     step("clear", "vsSky", "lfClear", [HDR]);
     step("echo", "vsSky", "lfEcho", [HDR], { one: [0, 1, 4] });
     step("mottle", "vsSky", "lfMottle", ["rgba8unorm"]);
     step("sky", "vsSky", "lfSkyMap", [HDR], { one: [0, 1, 4, 5] });
-    step("lamp", "vsSky", "lfLamp", [HDR], { one: [0, 1, 2, 4, 6, 7, 9, 10] });
-    step("dome", "vsSky", "lfDome", [HDR], { one: [0, 1, 2, 6, 7, 8, 11] });
-    step("nook", "vsSky", "lfNook", ["r8unorm"], { two: [1, 3] });
-    step("shade", "vsSky", "lfShade", [HDR], { zero: "born", one: [0, 1, 2, 3, 4, 6, 7, 9, 10, 11, 12, 13], two: [0, 1, 2, 3, 4, 5, 7] });
-    step("water", "lvWater", "lfWater", [HDR], { zero: "few", one: [0, 1, 2, 3, 4, 6, 7, 9, 10, 11, 12, 13], two: [3, 6], buffers: plainLayout, depth: {} });
-    step("gel", "lvThin", "lfGel", [{ format: HDR, blend: alphaBlend }], { zero: "few", one: [0, 11], buffers: plainLayout, depth: {} });
-    step("rain", "lvRain", "lfRain", [{ format: HDR, blend: alphaBlend }], { zero: "few", one: [0, 11], two: [8], buffers: plainLayout, depth: { depthWriteEnabled: false } });
+    step("tile", "vsSky", "lfTile", ["rg16float"], { one: [0, 2, 7] });
+    step("lamp", "vsSky", "lfLamp", ["rgba32float"], { one: [0, 1, 2, 4, 6, 7, 9, 10] });
+    step("dome", "vsSky", "lfDome", [HDR], { one: [0, 1, 2, 6, 7, 8, 11, 14] });
+    step("nook", "vsSky", "lfNook", ["rg16float"], { two: [1, 3] });
+    step("shade", "vsSky", "lfShade", [HDR], { zero: "born", one: [0, 1, 2, 3, 4, 6, 7, 9, 10, 11, 12, 13, 14], two: [0, 1, 2, 3, 4, 5, 7], depth: { depthWriteEnabled: false, depthCompare: "always" } });
+    step("under", "vsSky", "lfUnder", [HDR], { two: [3, 6], depth: { depthCompare: "always" } });
+    step("water", "lvWater", "lfWater", [HDR], { zero: "few", one: [0, 1, 2, 3, 4, 6, 7, 9, 10, 11, 12, 13, 14], two: [3, 6], buffers: plainLayout, depth: {} });
+    step("gel", "lvThin", "lfGel", [{ format: HDR, blend: alphaBlend }], { zero: "few", one: [0, 14], buffers: plainLayout, depth: {} });
+    step("rain", "lvRain", "lfRain", [{ format: HDR, blend: alphaBlend }], { zero: "few", one: [0, 14], two: [8], buffers: plainLayout, depth: { depthWriteEnabled: false } });
     step("bolt", "lvThin", "lfBolt", [{ format: HDR, blend: glowBlend }], { zero: "few", buffers: plainLayout, depth: { depthWriteEnabled: false } });
     step("aura", "lvThin", "lfAura", [{ format: HDR, blend: glowBlend }], { zero: "few", buffers: plainLayout, depth: { depthWriteEnabled: false, depthCompare: "greater-equal" } });
     for (const [name, fs] of [["line", "fsLine"], ["lineDark", "fsLineDark"], ["lineLit", "fsLineLit"]])
@@ -12384,25 +12532,28 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     step("mask", "lvThin", "fsMask", [{ format: HDR, writeMask: 0 }], { zero: "few", buffers: plainLayout, depth: {} });
     step("crack", "lvCrack", "fsCrack", [{ format: HDR, blend: { color: { srcFactor: "dst", dstFactor: "src" }, alpha: { srcFactor: "zero", dstFactor: "one" } } }], { zero: "all", depth: { depthWriteEnabled: false }, cull: "back" });
     step("flame", "lvThin", "lfFlame", [{ format: HDR, blend: alphaBlend }], { zero: "few", buffers: plainLayout, depth: { depthWriteEnabled: false, depthCompare: "always" } });
-    step("air", "vsSky", "lfAir", [HDR], { one: [0, 1, 2, 7, 11, 12, 13], two: [1, 3, 7] });
-    step("veil", "vsSky", "lfVeil", [{ format: HDR, blend: ADD_OVER }], { two: [3, 9] });
+    step("air", "vsSky", "lfAir", [HDR, "r16float"], { one: [0, 1, 2, 7, 11, 12, 13, 14], two: [1, 3, 7] });
+    step("veil", "vsSky", "lfVeil", [{ format: HDR, blend: ADD_OVER }], { one: [0, 1], two: [3, 9, 13], depth: { depthWriteEnabled: false, depthCompare: "always" } });
     step("steady", "vsSky", "lfSteady", [HDR], { one: [0, 1], two: [3, 5, 10, 12] });
     step("down", "vsSky", "lfDown", [HDR], { one: [0, 1], two: [10] });
     step("up", "vsSky", "lfUp", [{ format: HDR, blend: { color: { srcFactor: "src-alpha", dstFactor: "one" }, alpha: { srcFactor: "zero", dstFactor: "one" } } }], { one: [0, 1], two: [10] });
     step("grade", "vsSky", "lfGrade", ["rgba8unorm"], { one: [0, 1], two: [10, 11] });
     step("sharp", "vsSky", "lfSharp", [format], { two: [10] });
+    for (const name of ["air", "veil", "steady"]) pipes[name].deep = "all";   // 这几步看的远近连水面也算在内
     await Promise.all(jobs);
     // 大小不随画面变的图
     const USE = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT, tex = (w, h, format, usage = USE) => device.createTexture({ size: [w, h], format, usage });
     const box = (n, format, more) => device.createTexture({ size: [n, n, n], dimension: "3d", format, usage: GPUTextureUsage.TEXTURE_BINDING | more });
     const fresh = !luxShared;
     luxShared ??= { clear: tex(256, 64, HDR), echo: tex(32, 32, HDR), mottle: tex(256, 256, "rgba8unorm"), puff: box(64, "rgba8unorm", GPUTextureUsage.STORAGE_BINDING) };
-    const keep = { sky: tex(160, 100, HDR), lamp: tex(16, 1, HDR), still: [0, 1].map(() => tex(size.shade, size.shade, "depth24plus", USE | GPUTextureUsage.COPY_SRC)), pools: [0, 1].map(() => tex(size.pool ? 1024 : 1, size.pool ? 1024 : 1, "depth24plus")), mixed: tex(size.shade, size.shade, "depth24plus", USE | GPUTextureUsage.COPY_DST), domes: [0, 1, 2].map(() => tex(size.dome, size.dome, HDR)), flood: box(1, HDR, GPUTextureUsage.COPY_DST) };
+    const keep = { sky: tex(160, 100, HDR), lamp: tex(16, 1, "rgba32float", USE | GPUTextureUsage.COPY_SRC), tiles: [0, 1].map(() => tex(1024, 1024, "rg16float")), still: [0, 1].map(() => tex(size.shade, size.shade, "depth24plus", USE | GPUTextureUsage.COPY_SRC)), pools: [0, 1].map(() => tex(size.pool ? 1024 : 1, size.pool ? 1024 : 1, "depth24plus")), mixed: tex(size.shade, size.shade, "depth24plus", USE | GPUTextureUsage.COPY_DST), domes: [0, 1, 2].map(() => tex(size.dome, size.dome, HDR)), flood: box(1, HDR, GPUTextureUsage.COPY_DST) };
     const views = Object.fromEntries(Object.entries({ ...luxShared, ...keep }).filter(([, t]) => t).map(([k, t]) => [k, Array.isArray(t) ? t.map(t => t.createView()) : t.createView()]));
     views.shade = views.still[0]; views.wet = views.pools[0];
     const fine = device.createSampler({ magFilter: "linear", minFilter: "linear" }), wrap = device.createSampler({ magFilter: "linear", minFilter: "linear", addressModeU: "repeat", addressModeV: "repeat", addressModeW: "repeat" }), cmp = device.createSampler({ magFilter: "linear", minFilter: "linear", compare: "less-equal" });
     const o = { tier, size, pipes, zero, keep, views, samplers: [null, fine, wrap, cmp], ubo: device.createBuffer({ size: 1024, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }), data: new Float32Array(256),
       fit: null, groups: new Map(), ids: new WeakMap(), nextId: 1, frame: 0, still: new Float32Array(16), cam: null, domeStep: 0, domeTurn: 0, domeAt: [null, null, null], domeSun: null, front: null, back: null, pace: 16, cast: { cap: 0, index: null, jobs: null, jobCap: 0 } };
+    o.lampBuf = device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    Object.assign(o, { tileTurn: 0, tileStep: 0, tileAt: null, castRev: [0, 0], mixKey: "", cells: new Uint8Array(CAST_CELLS ** 2), dirt: new Uint8Array(CAST_CELLS ** 2) });
     if (tier === 3) { o.flood = buildFlood(); views.flood = o.flood.views[0]; }
     o.zeroU = device.createBindGroup({ layout: onlyU, entries: [{ binding: 0, resource: { buffer: ubo } }] });
     o.zeroBorn = device.createBindGroup({ layout: withBorn, entries: [{ binding: 0, resource: { buffer: ubo } }, { binding: 10, resource: bornTex.createView() }] });
@@ -12461,8 +12612,8 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const list = which === 1 ? step.one : step.two, layout = which === 1 ? step.l1 : step.l2;
     if (!layout) return null;
     const v = o.views, f = o.fit, past = f?.past[o.frame & 1], D = o.domeTurn;
-    const pick = which === 1 ? b => b === 0 ? { buffer: o.ubo } : b < 4 ? o.samplers[b] : [v.clear, v.echo, v.sky, v.mottle, v.puff, v.domes[(D + 1) % 3], v.domes[(D + 2) % 3], v.lamp, v.shade, v.wet][b - 4]
-      : b => [f?.a, f?.b, f?.c, step.deep === "all" ? f?.deepAll : f?.deep, f?.nook, past, f?.copy, v.flood, weatherTex?.luxView ?? (weatherTex && (weatherTex.luxView = weatherTex.createView({ dimension: "2d-array" }))), f?.veil, step.input ?? f?.hdr, f?.glow[0], f?.d][b];
+    const pick = which === 1 ? b => b === 0 ? { buffer: o.ubo } : b === 14 ? { buffer: o.lampBuf } : b < 4 ? o.samplers[b] : [v.clear, v.echo, v.sky, v.mottle, v.puff, v.domes[(D + 1) % 3], v.domes[(D + 2) % 3], v.tiles[o.tileTurn], v.shade, v.wet][b - 4]
+      : b => [f?.a, f?.b, f?.c, step.deep === "all" ? o.deepest : f?.deep, f?.nook, past, f?.copy, v.flood, weatherTex?.luxView ?? (weatherTex && (weatherTex.luxView = weatherTex.createView({ dimension: "2d-array" }))), f?.veil, step.input ?? f?.hdr, f?.glow[0], f?.d, f?.veilFar][b];
     const what = list.map(pick), id = r => { const k = r.buffer ?? r; if (!o.ids.has(k)) o.ids.set(k, o.nextId++); return o.ids.get(k); };
     const key = which + ":" + list.join() + "|" + what.map(id).join();
     let g = o.groups.get(key);
@@ -12480,7 +12631,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
   function dropLux(o) {
     if (!o) return;
     for (const t of [...Object.values(o.keep).flat(), ...(o.fit?.all ?? [])]) t?.destroy();
-    o.flood?.all.forEach(t => t.destroy()); o.ubo.destroy(); o.cast.index?.destroy(); o.cast.jobs?.destroy();
+    o.flood?.all.forEach(t => t.destroy()); o.ubo.destroy(); o.lampBuf.destroy(); o.cast.index?.destroy(); o.cast.jobs?.destroy();
   }
   // 跟画面一样大的图。f.w、f.h 是算光用的大小，低档比最后的画面小一圈
   function fitLuxSize(o) {
@@ -12492,9 +12643,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const USE = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT, all = [];
     const tex = (w, h, format, more = 0) => { const t = device.createTexture({ size: [Math.max(1, w), Math.max(1, h)], format, usage: USE | more }); all.push(t); return t; };
     const HDR = "rgba16float", half = [Math.ceil(w / 2), Math.ceil(h / 2)], f = { w, h, W, H, all };
-    f.tHdr = tex(w, h, HDR, GPUTextureUsage.COPY_SRC); f.tCopy = tex(w, h, HDR, GPUTextureUsage.COPY_DST);
-    f.tDeep = tex(w, h, "depth32float", GPUTextureUsage.COPY_SRC); f.tDeepAll = tex(w, h, "depth32float", GPUTextureUsage.COPY_DST);
-    for (const [k, t] of [["a", tex(w, h, "rgba8unorm")], ["b", tex(w, h, "rgba8unorm")], ["c", tex(w, h, "rg8unorm")], ["d", tex(w, h, "rg16float")], ["hdr", f.tHdr], ["copy", f.tCopy], ["deep", f.tDeep], ["deepAll", f.tDeepAll], ["nook", tex(...half, "r8unorm")], ["veil", tex(...half, HDR)], ["ldr", tex(W, H, "rgba8unorm")]]) f[k] = t.createView();
+    for (const [k, t] of [["a", tex(w, h, "rgba8unorm")], ["b", tex(w, h, "rgba8unorm")], ["c", tex(w, h, "rg8unorm")], ["d", tex(w, h, "rg16float")], ["hdr", tex(w, h, HDR)], ["copy", tex(w, h, HDR)], ["deep", tex(w, h, "depth32float")], ["deepAll", tex(w, h, "depth32float")], ["nook", tex(...half, "rg16float")], ["veil", tex(...half, HDR)], ["veilFar", tex(...half, "r16float")], ["ldr", tex(W, H, "rgba8unorm")]]) f[k] = t.createView();
     f.past = [0, 1].map(() => tex(W, H, HDR).createView());
     f.glow = Array.from({ length: 6 }, (_, i) => tex(W >> i + 1, H >> i + 1, HDR).createView());
     o.fit = f;
@@ -12521,6 +12670,7 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     : b === LIT_ORE ? [1, 0.1, 0.06, 9] : b >= RED_TORCH && b < RED_TORCH_OFF ? [1, 0.12, 0.06, 7] : isPortal(b) ? [0.55, 0.16, 1, 11] : null;
   const HALTON = Array.from({ length: 16 }, (_, i) => [2, 3].map(n => { let f = 1, r = 0; for (let k = i + 1; k > 0; k = Math.floor(k / n)) { f /= n; r += f * (k % n); } return r - 0.5; }));
   // ---- 阴影图 ----
+  const CAST_CELLS = 32;
   // 太阳走得很慢，方块也不常变，所以地形、花草和水不用每帧都画：分几帧画进后面那张图，画完一整张再换到前面来用。
   // 镜头周围一圈全画上，转头的时候不用重画。生物的影子每帧画在前面那张的拷贝上
   function castRing(o, at, [axis, across]) {
@@ -12546,11 +12696,11 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
       const at = cam.map(v => Math.round(v / 2) * 2);
       // 低档：什么都没变就不画
       if (!now && !o.tier && o.front.rev === terrainRevision && toward(o.front) > 0.9999985 && at.every((v, i) => v === o.front.at[i])) return;
-      const steps = now ? 1 : o.steps ?? Math.max(3, Math.min(12, Math.round(110 / o.pace))), list = castRing(o, at, N.basis), weigh = s => s.count / 12 + s.wet.water * 2 + 20;
+      const steps = now ? 1 : o.steps ?? Math.max(5, Math.min(12, Math.round(110 / o.pace))), list = castRing(o, at, N.basis), weigh = s => s.count / 12 + s.wet.water * 2 + 20;
       const parts = Array.from({ length: steps }, () => []), share = list.reduce((n, s) => n + weigh(s), 0) / steps;
       let sum = 0;
       for (const s of list) { parts[Math.min(steps - 1, Math.floor(sum / share))].push(s); sum += weigh(s); }
-      o.back = { i: o.front ? 1 - o.front.i : 0, at, light: N.light, basis: N.basis, parts, draws: [], step: 0, rev: -1, mask: (N.light[0] > 0 ? 1 : 2) | (N.light[1] > 0 ? 4 : 8) | (N.light[2] > 0 ? 16 : 32) };
+      o.back = { i: o.front ? 1 - o.front.i : 0, at, light: N.light, basis: N.basis, parts, draws: [], step: 0, rev: -1, water: list.some(s => s.wet.water), mask: (N.light[0] > 0 ? 1 : 2) | (N.light[1] > 0 ? 4 : 8) | (N.light[2] > 0 ? 16 : 32) };
     }
   }
   // 相对镜头的位置 -> 某张阴影图
@@ -12604,13 +12754,71 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
     if (o.size.herbs) { luxUse(o, pass, "castHerb"); for (const s of sections) if (s.wet.plants && s.wet.buf && s.castFar < o.size.herbs + 12) { pass.setVertexBuffer(0, s.wet.buf); pass.draw(s.wet.plants, 1, s.wet.lava + s.wet.water * 4); } }
     pass.end();
-    if (o.size.pool) {
+    o.castRev[b.i]++;
+    if (o.size.pool && b.water) {
       pass = luxPass(enc, [], { view: v.pools[b.i], depthClearValue: 1, depthLoadOp: load, depthStoreOp: "store" });
       luxUse(o, pass, "castWater");
       for (const s of sections) if (s.wet.water && s.wet.buf && s.wet.indexBuf) { pass.setVertexBuffer(0, s.wet.buf); pass.setIndexBuffer(s.wet.indexBuf, s.wet.indexType); pass.drawIndexed(s.wet.water * 6, 1, 0, s.wet.lava); }
       pass.end();
     }
-    if ((b.step = to) === b.parts.length) { o.front = { i: b.i, at: b.at, light: b.light, basis: b.basis, rev: b.rev }; o.back = null; }
+    if ((b.step = to) === b.parts.length) { o.front = { i: b.i, at: b.at, light: b.light, basis: b.basis, rev: b.rev, water: b.water }; o.back = null; }
+  }
+  // 会动的东西的影子画在地形那张的拷贝上。拷贝只在地形那张换了的时候整张抄；平时把上一帧画过的那几小块擦回原样就行
+  function castCells(o, n, itemPlan, cam) {
+    const M = o.data.subarray(48, 64), cells = o.cells.fill(0), size = CAST_CELLS, pad = size * 3 / o.size.shade, far = 10 / o.size.far;
+    let x0 = 9, x1 = -9, y0 = 9, y1 = -9;
+    const mark = () => {
+      if (x0 > x1) return;
+      let a = 9, b = -9, c = 9, d = -9;
+      for (const x of x0 < 0 && x1 > 0 ? [x0, 0, x1] : [x0, x1]) for (const y of y0 < 0 && y1 > 0 ? [y0, 0, y1] : [y0, y1]) {
+        const k = 1 / (Math.sqrt(Math.sqrt(x * x * x * x + y * y * y * y)) * 0.85 + 0.15), p = x * k, q = y * k;
+        if (p < a) a = p; if (p > b) b = p; if (q < c) c = q; if (q > d) d = q;
+      }
+      const cell = v => Math.max(0, Math.min(size - 1, Math.floor(v * size))), x2 = cell(b * 0.5 + 0.5 + pad / size), y2 = cell(0.5 - c * 0.5 + pad / size);
+      for (let y = cell(0.5 - d * 0.5 - pad / size); y <= y2; y++) for (let x = cell(a * 0.5 + 0.5 - pad / size); x <= x2; x++) cells[y * size + x] = 1;
+      x0 = y0 = 9; x1 = y1 = -9;
+    };
+    // 一个盒子：中心，和往三个方向各多宽。挨在一起的并成一块再算
+    const add = (x, y, z, a, b, c) => {
+      x -= cam[0]; y -= cam[1]; z -= cam[2]; x -= PERIOD * Math.round(x / PERIOD); z -= PERIOD * Math.round(z / PERIOD);
+      const p = M[0] * x + M[4] * y + M[8] * z + M[12], q = M[1] * x + M[5] * y + M[9] * z + M[13], w = Math.abs(M[0]) * a + Math.abs(M[4]) * b + Math.abs(M[8]) * c, h = Math.abs(M[1]) * a + Math.abs(M[5]) * b + Math.abs(M[9]) * c;
+      if (Math.max(x1, p + w) - Math.min(x0, p - w) > far || Math.max(y1, q + h) - Math.min(y0, q - h) > far) mark();
+      x0 = Math.min(x0, p - w); x1 = Math.max(x1, p + w); y0 = Math.min(y0, q - h); y1 = Math.max(y1, q + h);
+    };
+    const placed = (f, o, cx, cy, cz, a, b, c) => add(f[o] * cx + f[o + 1] * cy + f[o + 2] * cz + f[o + 3], f[o + 4] * cx + f[o + 5] * cy + f[o + 6] * cz + f[o + 7], f[o + 8] * cx + f[o + 9] * cy + f[o + 10] * cz + f[o + 11],
+      Math.abs(f[o]) * a + Math.abs(f[o + 1]) * b + Math.abs(f[o + 2]) * c, Math.abs(f[o + 4]) * a + Math.abs(f[o + 5]) * b + Math.abs(f[o + 6]) * c, Math.abs(f[o + 8]) * a + Math.abs(f[o + 9]) * b + Math.abs(f[o + 10]) * c);
+    const loose = (f, stride, count, many) => {
+      for (let i = 0; i < count; i += many) {
+        const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+        for (let j = i, o = i * stride; j < Math.min(count, i + many); j++, o += stride) for (let k = 0; k < 3; k++) { const v = f[o + k]; if (v < lo[k]) lo[k] = v; if (v > hi[k]) hi[k] = v; }
+        add((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2, (hi[0] - lo[0]) / 2, (hi[1] - lo[1]) / 2, (hi[2] - lo[2]) / 2);
+      }
+    };
+    if (n.playerShade) loose(playerMesh.f, 4, n.playerShade, n.playerShade);
+    for (let i = 0, f = boxBatch.f; i < n.boxShade; i++) { const o = i * 24, a = f[o + 12], b = f[o + 13], c = f[o + 14], d = f[o + 16], e = f[o + 17], g = f[o + 18]; placed(f, o, (a + d) / 2, (b + e) / 2, (c + g) / 2, Math.abs(d - a) / 2, Math.abs(e - b) / 2, Math.abs(g - c) / 2); }
+    for (let i = 0; i < n.loose; i++) placed(lumpBatch.f, i * 14, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5);
+    for (const [, first, k] of itemPlan) for (let i = 0; i < k; i++) placed(itemBatch.f, (first + i) * 13, 0.5, 0.5, 0.5, 1, 1, 1);
+    loose(mobMesh.f, 6, n.mob, 6); loose(flatLoose.f, 6, n.flatShade, 6);
+    mark();
+  }
+  function mixCast(o, enc, used, n, itemPlan, cam) {
+    const v = o.views, key = used.i + ":" + o.castRev[used.i], same = o.mixKey === key;
+    if (!same) { enc.copyTextureToTexture({ texture: o.keep.still[used.i] }, { texture: o.keep.mixed }, [o.size.shade, o.size.shade]); o.mixKey = key; }
+    const pass = luxPass(enc, [], { view: v.mixed, depthLoadOp: "load", depthStoreOp: "store" });
+    if (same) {
+      const k = o.size.shade / CAST_CELLS, dirt = o.dirt;
+      let ready = false;
+      for (let y = 0; y < CAST_CELLS; y++) for (let x = 0; x < CAST_CELLS; x++) {
+        if (!dirt[y * CAST_CELLS + x]) continue;
+        const from = x;
+        while (x < CAST_CELLS && dirt[y * CAST_CELLS + x]) x++;
+        if (!ready) { v.shade = v.still[used.i]; luxUse(o, pass, "wipe"); v.shade = v.mixed; ready = true; }
+        pass.setScissorRect(from * k, y * k, (x - from) * k, k); pass.draw(3);
+      }
+      if (ready) pass.setScissorRect(0, 0, o.size.shade, o.size.shade);
+    }
+    castCells(o, n, itemPlan, cam); [o.cells, o.dirt] = [o.dirt, o.cells];
+    return pass;
   }
   // ---- 会动的东西上一帧在哪里 ----
   // 画每个生物、掉落物之前记一下（trail），画完按东西找到上一帧的那一段，把当时的位置排成和这一帧一样的顺序交给显卡。
@@ -12732,8 +12940,19 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     const storm = wetness * (weather.wasThunder + (weather.thunder - weather.wasThunder) * part);
     d[115] *= (0.88 + 0.0024 * video.bright) * (1 - 0.3 * storm);   // 视频设置里的亮度；雷雨时更暗
     luxScene(o, { cam, sun, wetness, storm, dt, days, turnOver, luck, fresh });
+    const gone = o.tileAt ? [0, 1].map(i => Math.abs((d[93 + i] - o.tileAt[i] + PERIOD * 1.5) % PERIOD - PERIOD / 2)) : [99, 99];
+    if (Math.max(...gone) > 4) { o.tileStep = -1; o.tileAt = [d[93], d[94]]; } else if (!o.tileStep) o.tileAt = [d[93], d[94]];   // 低云底图：第一次、时间跳了就整张重画
+    d.set([...o.tileAt, video.fade && performance.now() - lastBorn < video.fade * 50 + 250 ? 1 : 0, 0], 160);
     o.cam = [...cam]; o.still.set(still);
     return { sun, light, basis: [axis, across], wetness };
+  }
+  // 低云底图：两张轮流，一张在用，一张每帧画十六分之一
+  function luxTile(o, enc) {
+    if (o.data[95] < 0.5) return;
+    const pass = luxPass(enc, [o.views.tiles[1 - o.tileTurn]], undefined, "load"), all = o.tileStep < 0;
+    if (!all) pass.setScissorRect(0, o.tileStep * 64, 1024, 64);
+    luxDraw(o, pass, "tile"); pass.end();
+    if (all || ++o.tileStep === 16) { o.tileStep = 0; o.tileTurn = 1 - o.tileTurn; }
   }
   // 云图轮流画：三张里两张在用，一张在画，每帧画十六分之一，画完一整张再换上去
   function luxDome(o, enc, N, cam) {
@@ -12775,20 +12994,24 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     if (shady) nextCast(o, N, cam);
     const back = shady ? o.back : null, used = back && back.step + 1 === back.parts.length ? back : o.front;
     if (back) o.data.set(castMatrix(o, back, cam), 120);
-    if (used) { o.data.set(castMatrix(o, used, cam), 48); v.wet = v.pools[used.i]; v.shade = v.still[used.i]; }
+    if (used) { o.data.set(castMatrix(o, used, cam), 48); o.data[163] = used.water ? 1 : 0; v.wet = v.pools[used.i]; v.shade = v.still[used.i]; }
     const pasts = luxPasts(n), moved = n.playerShade || n.loose || itemPlan.length || n.boxShade || n.mob || n.flatShade;
     if (moved && shady) v.shade = v.mixed;
     device.queue.writeBuffer(o.ubo, 0, o.data);
     const terrainPlan = prepareTerrain(enc, cam);
     let pass;
     const full = (name, views, load) => { pass = luxPass(enc, views, undefined, load); luxDraw(o, pass, name); pass.end(); };
-    full("sky", [v.sky]); full("lamp", [v.lamp]);
+    // 天空图：太阳走得很慢，四帧轮流更新一圈；闪电、时间跳了、天气突变时整张重画
+    const sky = [...N.sun, o.data[86] * 9, N.wetness], sudden = !o.skyWas || !o.frame || sky.some((s, i) => Math.abs(s - o.skyWas[i]) > 0.012);
+    o.skyWas = sky;
+    pass = luxPass(enc, [v.sky], undefined, sudden ? "clear" : "load"); if (!sudden) pass.setScissorRect(0, (o.frame & 3) * 25, 160, 25); luxDraw(o, pass, "sky"); pass.end();
+    full("lamp", [v.lamp]); enc.copyTextureToBuffer({ texture: o.keep.lamp }, { buffer: o.lampBuf, bytesPerRow: 256 }, [16, 1]);
+    luxTile(o, enc);
     luxDome(o, enc, N, cam);
     // ---- 阴影 ----
     if (back) drawCast(o, enc);
     if (v.shade === v.mixed && used) {
-      enc.copyTextureToTexture({ texture: o.keep.still[used.i] }, { texture: o.keep.mixed }, [o.size.shade, o.size.shade]);
-      pass = luxPass(enc, [], { view: v.mixed, depthLoadOp: "load", depthStoreOp: "store" });
+      pass = mixCast(o, enc, used, n, itemPlan, cam);
       if (n.playerShade) { luxUse(o, pass, "castBody"); pass.setVertexBuffer(0, playerBuf); pass.draw(n.playerShade); }
       if (n.loose) { luxUse(o, pass, "castLump"); pass.setVertexBuffer(0, lumpBatch.buf); pass.draw(36, n.loose); }
       if (itemPlan.length) { luxUse(o, pass, "castItem"); pass.setVertexBuffer(0, itemBatch.buf); for (const [m, first, k] of itemPlan) { pass.setVertexBuffer(1, m.buf); pass.draw(m.n, k, 0, first); } }
@@ -12817,23 +13040,30 @@ fn combine(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     }
     pass.end();
     // ---- 算光 ----
-    full("nook", [f.nook]); full("shade", [f.hdr]);
-    const size = [f.w, f.h];
-    enc.copyTextureToTexture({ texture: f.tDeep }, { texture: f.tDeepAll }, size);
-    const wet = visible.some(s => s.wet.water);
-    if (wet) enc.copyTextureToTexture({ texture: f.tHdr }, { texture: f.tCopy }, size);
-    pass = luxPass(enc, [f.hdr], { view: f.deepAll, depthLoadOp: "load", depthStoreOp: "store" }, "load");
-    if (F.mining && o.cracking) { luxUse(o, pass, "crack"); pass.draw(36); }
-    put("mask", maskMesh.buf, n.mask);   // 船里面看不到水
-    if (wet) {
-      luxUse(o, pass, "water");
-      for (let i = visible.length - 1; i >= 0; i--) { const { lava, water, buf, indexBuf, indexType } = visible[i].wet; if (water && indexBuf) { pass.setVertexBuffer(0, buf); pass.setIndexBuffer(indexBuf, indexType); pass.drawIndexed(water * 6, 1, 0, lava); } }
+    full("nook", [f.nook]);
+    const wet = visible.some(s => s.wet.water), crack = F.mining && o.cracking;
+    o.deepest = f.deep;
+    const plain = !(wet || crack || n.mask || n.glow || n.aura);
+    if (plain) full("air", [f.veil, f.veilFar]);
+    pass = luxPass(enc, [plain ? f.hdr : f.copy], { view: f.deep, depthReadOnly: true }); luxDraw(o, pass, "shade");
+    // 一样透明的东西都没有时，先算好雾，后面的直接接着画；有的话要等它们画完，雾才知道看到的有多远
+    if (!plain) {
+      pass.end();
+      o.deepest = f.deepAll;
+      pass = luxPass(enc, [f.hdr], { view: f.deepAll, depthClearValue: 0, depthLoadOp: "clear", depthStoreOp: "store" }); luxDraw(o, pass, "under");
+      if (crack) { luxUse(o, pass, "crack"); pass.draw(36); }
+      put("mask", maskMesh.buf, n.mask);   // 船里面看不到水
+      if (wet) {
+        luxUse(o, pass, "water");
+        for (let i = visible.length - 1; i >= 0; i--) { const { lava, water, buf, indexBuf, indexType } = visible[i].wet; if (water && indexBuf) { pass.setVertexBuffer(0, buf); pass.setIndexBuffer(indexBuf, indexType); pass.drawIndexed(water * 6, 1, 0, lava); } }
+      }
+      put("gel", glowMesh.buf, n.glow); put("aura", auraMesh.buf, n.aura);
+      pass.end();
+      full("air", [f.veil, f.veilFar]);
+      pass = luxPass(enc, [f.hdr], { view: f.deepAll, depthReadOnly: true }, "load");
     }
-    put("gel", glowMesh.buf, n.glow); put("aura", auraMesh.buf, n.aura);
-    pass.end();
-    for (const name of ["air", "veil", "steady"]) o.pipes[name].deep = "all";
-    full("air", [f.veil]); full("veil", [f.hdr], "load");
-    pass = luxPass(enc, [f.hdr], { view: f.deepAll, depthLoadOp: "load", depthStoreOp: "store" }, "load");
+    // 雾盖上去，接着画闪电、雨、选中框和火：都只看远近、不改远近，放在同一步里
+    luxDraw(o, pass, "veil");
     put("bolt", boltMesh.buf, n.bolt);
     if (n.rain && weatherTex) put("rain", rainMesh.buf, n.rain);
     if (n.line > 0) { if (opt.outline) { luxUse(o, pass, "lineDark"); pass.setVertexBuffer(0, lineBuf); pass.draw(n.line / 2); luxUse(o, pass, "lineLit"); pass.draw(n.line / 2, 1, n.line / 2); } else put("line", lineBuf, n.line); }
